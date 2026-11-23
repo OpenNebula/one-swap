@@ -20,6 +20,7 @@ require 'etc'
 require 'json'
 require 'logger'
 require 'fileutils'
+require 'open3'
 require 'rexml/document'
 require 'shellwords'
 require 'socket'
@@ -231,6 +232,8 @@ class OneSwapHelper < OpenNebulaHelper::OneHelper
         # carry a different (much smaller) set of columns.
         SHIFT_VM   = 4
         BLUEPRINT  = 5
+        # The VMs Shift sees at the source site, to pick a batch from.
+        SHIFT_SOURCE_VM = 6
 
     end
 
@@ -285,6 +288,12 @@ class OneSwapHelper < OpenNebulaHelper::OneHelper
         VOBJECT::BLUEPRINT => {
             :struct  => ['BLUEPRINT_LIST', 'BLUEPRINT'],
             :columns => { :NAME => 30, :RESOURCE_GROUP => 30, :VMCOUNT => 7 },
+            :cli     => [],
+            :dialogue => ->(arg) {}
+        },
+        VOBJECT::SHIFT_SOURCE_VM => {
+            :struct  => ['VM_LIST', 'VM'],
+            :columns => { :NAME => 40, :STATE => 12, :DISKS => 5, :RESOURCE_GROUP => 30 },
             :cli     => [],
             :dialogue => ->(arg) {}
         }
@@ -2256,6 +2265,9 @@ class OneSwapHelper < OpenNebulaHelper::OneHelper
     # mount -- no local copy, since guest disks can exceed the worker's local
     # storage. That mutates Shift's output: regenerating a disk means
     # re-running the blueprint.
+    #
+    # The import then renames the disks into the image datastore when it is
+    # on the same mount, and copies them otherwise (#shift_swap_in?).
     def run_shift_conversion
         local_path_image_allocation_preflight!
 
@@ -2277,6 +2289,12 @@ class OneSwapHelper < OpenNebulaHelper::OneHelper
 
     # Run the OS morph (virtio drivers, initramfs, bootloader) against the
     # converted disks, in place on the mount.
+    #
+    # A failed morph is a warning by default and the disks are imported
+    # without it, so that the operator can fix the guest by hand; with
+    # --shift-strict-morph it fails the VM instead.
+    #
+    # @return [Boolean] whether the morph succeeded
     def morph_shift_disks(disks)
         env = v2v_env
         warn_unreadable_kernel_for_libguestfs(env)
@@ -2289,25 +2307,38 @@ class OneSwapHelper < OpenNebulaHelper::OneHelper
                     "-i libvirtxml #{Shellwords.escape(write_shift_domain_xml(disks))}"
                 end
 
-        stdout, status = run_cmd_report(
-            "virt-v2v-in-place #{input} -v --machine-readable", true
-        )
+        command = "virt-v2v-in-place #{input} -v --machine-readable"
+        stdout, status = run_cmd_report(command, true)
 
-        return if status.success?
+        return true if status.success?
 
         reason = v2v_failure_reason(stdout)
 
         # virt-v2v only morphs guests it recognises. Plenty of minimal
         # distributions do not need it -- they already carry virtio -- so
         # point at the flag instead of just failing.
-        if reason.include?('unable to convert this guest type')
-            raise "virt-v2v-in-place cannot convert this guest: #{reason}\n"\
-                  'If it already boots under KVM (minimal distributions such as Alpine '\
-                  'usually do, having virtio built in), re-run with --shift-skip-morph '\
-                  'to import the converted disks without the OS morph.'
+        hint = if reason.include?('unable to convert this guest type')
+                   'virt-v2v does not recognise this guest. If it already boots under KVM '\
+                   '(minimal distributions such as Alpine usually do, having virtio built in), '\
+                   '--shift-skip-morph imports it without the OS morph.'
+               else
+                   'The OS morph installs the virtio drivers and fixes the initramfs and '\
+                   'bootloader for KVM; without it the guest may not boot.'
+               end
+
+        if @options[:shift_strict_morph]
+            raise "virt-v2v-in-place failed for #{@options[:name]}: #{reason}\n#{hint}"
         end
 
-        raise "virt-v2v-in-place failed for #{@options[:name]}: #{reason}"
+        @logger.warn "virt-v2v-in-place failed for #{@options[:name]}: #{reason}"
+        puts "Warning: the OS morph of #{@options[:name]} failed; importing its disks without it.".brown
+        puts "  Command: #{command}".brown
+        puts "  Error:   #{reason}".brown
+        puts "  #{hint}".brown
+        puts '  To morph it later, run virt-v2v-in-place on the image files (SOURCE in '\
+             '"oneimage show") while the VM is powered off. --shift-strict-morph fails '\
+             'the VM instead of importing it.'.brown
+        false
     end
 
     # Pull the real reason out of a failed virt-v2v run.
@@ -2367,6 +2398,139 @@ class OneSwapHelper < OpenNebulaHelper::OneHelper
         File.open(xml_path, 'w') {|f| doc.write(f) }
 
         xml_path
+    end
+
+    MIB = 1024 * 1024
+
+    # Whether the converted Shift disks can be renamed into the image
+    # datastore instead of copied, which says which it does and why.
+    #
+    # A rename is instant at any size, but only within one mount: rename(2)
+    # fails across mount points, even of the same export, and ONTAP refuses
+    # it across qtrees. So the image datastore's directory must be on the
+    # Shift mount, for example a symlink into a plain directory on it, and
+    # OneSwap must run on the OpenNebula front-end, where that directory is.
+    def shift_swap_in?(disks)
+        reason = shift_swap_in_reason(disks)
+
+        if reason
+            puts "Importing by copy: #{reason}."
+            return false
+        end
+
+        puts 'Importing without a copy: the converted disks are moved into the image datastore.'
+        unless @options[:persistent_img]
+            puts 'The images are persistent, since they are the only copy of the disks.'
+        end
+        true
+    end
+
+    # @return [String, nil] why the disks have to be copied, nil if they can be renamed
+    def shift_swap_in_reason(disks)
+        if @options[:http_transfer]
+            return 'http_transfer is enabled, so OneSwap is not on the OpenNebula front-end'
+        end
+
+        datastores = @options[:datastore].to_s.split(',').map(&:strip).map(&:to_i)
+
+        disks.each_with_index do |disk, i|
+            ds_id = datastores[i] || datastores.first
+            ds    = datastore_paths(ds_id)
+
+            return "datastore #{ds_id} uses DS_MAD #{ds[:ds_mad]}, not fs" unless ds[:ds_mad] == 'fs'
+
+            base = ds[:base_path].to_s
+            return "datastore #{ds_id} (#{base}) is not on this host" unless Dir.exist?(base)
+
+            # OpenNebula records sizes in MiB and resizes disks to that size on
+            # deployment, so the image must be exactly the disk's size.
+            size = qcow2_virtual_size(disk)
+            unless (size % MIB).zero?
+                return "#{File.basename(disk)} is #{size} bytes, not a whole number of MiB"
+            end
+
+            error = rename_probe_error(File.dirname(disk), base)
+            return "datastore #{ds_id} (#{base}): #{error}" if error
+        end
+
+        nil
+    end
+
+    # The datastore attributes the swap-in depends on.
+    def datastore_paths(ds_id)
+        ds = OpenNebula::Datastore.new_with_id(ds_id, @client)
+        rc = ds.info
+        raise "Unable to read datastore #{ds_id}: #{rc.message}" if OpenNebula.is_error?(rc)
+
+        { :base_path => ds['BASE_PATH'], :ds_mad => ds['DS_MAD'] }
+    end
+
+    # The virtual size of a qcow2 disk, in bytes.
+    def qcow2_virtual_size(path)
+        out, status = Open3.capture2('qemu-img', 'info', '--output=json', '-f', 'qcow2', path)
+        raise "qemu-img info failed for #{path}" unless status.success?
+
+        JSON.parse(out)['virtual-size'].to_i
+    end
+
+    # Renames a probe file from one directory to the other and back: the
+    # exact operation the swap-in needs, so no guessing at mounts.
+    #
+    # @return [String, nil] why it failed, nil if it worked
+    def rename_probe_error(from_dir, to_dir)
+        name = ".oneswap-rename-probe-#{Process.pid}"
+        here = File.join(from_dir, name)
+        there = File.join(to_dir, name)
+
+        File.write(here, '')
+        File.rename(here, there)
+        File.rename(there, here)
+        nil
+    rescue Errno::EXDEV
+        "not on the same mount as #{from_dir}"
+    rescue SystemCallError => e
+        "cannot move files there from #{from_dir}: #{e.message}"
+    ensure
+        [here, there].each do |path|
+            File.delete(path) if path && File.exist?(path)
+        rescue SystemCallError
+            nil
+        end
+    end
+
+    # Replaces the empty image file OpenNebula just created with the
+    # converted disk.
+    def rename_into_image(disk, source)
+        # File.rename, never FileUtils.mv: across filesystems mv would
+        # quietly copy the whole disk.
+        File.rename(disk, source)
+    end
+
+    # Gives a moved disk to the datastore user, like the rest of the datastore.
+    def own_for_datastore(source)
+        if Process.uid.zero?
+            user = Etc.getpwnam(DATASTORE_USER)
+            File.chown(user.uid, user.gid, source)
+        elsif File.stat(source).uid != Process.uid
+            puts "Warning: #{source} is not owned by #{Etc.getpwuid(Process.uid).name}, "\
+                 "and only root can give it to #{DATASTORE_USER}.".brown
+        end
+    end
+
+    # Undoes the swap-ins of a failed import, so that deleting its images
+    # does not delete the converted disks with them.
+    #
+    # @param swapped [Array<Array>] [image id, image source, original disk path]
+    # @return [Array<Integer>] images still holding a disk, which must be kept
+    def restore_swapped_disks(swapped)
+        swapped.filter_map do |id, source, disk|
+            File.rename(source, disk)
+            nil
+        rescue SystemCallError => e
+            puts "Warning: could not move #{source} back to #{disk} (#{e.message}); "\
+                 "keeping image #{id}, which holds the converted disk.".brown
+            id
+        end
     end
 
     def prepare_delta_conversion(vm)
@@ -3550,7 +3714,11 @@ class OneSwapHelper < OpenNebulaHelper::OneHelper
         # Images of a failed import are deleted: a retry needs their names.
         created = []
         img_ids = []
-        persistent_image = @options[:persistent_img] ? 'YES' : 'NO'
+        # Shift disks already on the image datastore's mount are moved into
+        # their images rather than copied.
+        swap = @options[:shift] ? shift_swap_in?(disks) : false
+        swapped = []
+        persistent_image = @options[:persistent_img] || swap ? 'YES' : 'NO'
         t0 = Time.now
         import_metrics = []
 
@@ -3583,21 +3751,38 @@ class OneSwapHelper < OpenNebulaHelper::OneHelper
             end
             customization_seconds = Time.now - customization_t0
 
-            if @options[:http_transfer]
-                path = http_image_url(d)
-                puts "Using HTTP transfer for image #{i}: #{path}"
-                server_thread = start_http_transfer_server(File.dirname(d))
-            else
-                path = d
-            end
-
             img_name = "#{@options[:name]}_#{i}"
-            img.add_element('//IMAGE', {
-                                'NAME' => img_name,
-                'TYPE' => guest_info ? 'OS' : 'DATABLOCK',
-                'PATH' => path,
-                'PERSISTENT' => persistent_image
-                            })
+
+            if swap
+                # An empty image of the disk's exact size, which the disk then
+                # replaces. Only a DATABLOCK can be created empty; the type is
+                # changed once the disk is in.
+                #
+                # TODO(lab): an empty qcow2 DATABLOCK on an fs datastore, and
+                # the VM booting from it once swapped and changed to OS.
+                img.add_element('//IMAGE', {
+                                    'NAME' => img_name,
+                    'TYPE' => 'DATABLOCK',
+                    'SIZE' => (qcow2_virtual_size(d) / MIB).to_s,
+                    'FORMAT' => 'qcow2',
+                    'PERSISTENT' => persistent_image
+                                })
+            else
+                if @options[:http_transfer]
+                    path = http_image_url(d)
+                    puts "Using HTTP transfer for image #{i}: #{path}"
+                    server_thread = start_http_transfer_server(File.dirname(d))
+                else
+                    path = d
+                end
+
+                img.add_element('//IMAGE', {
+                                    'NAME' => img_name,
+                    'TYPE' => guest_info ? 'OS' : 'DATABLOCK',
+                    'PATH' => path,
+                    'PERSISTENT' => persistent_image
+                                })
+            end
 
             puts "Allocating image #{i} in OpenNebula"
 
@@ -3624,9 +3809,33 @@ class OneSwapHelper < OpenNebulaHelper::OneHelper
             if img_state == 'ERROR'
                 raise ImageImportError,
                       "OpenNebula could not import image #{img.id} (#{img_name}): #{img['TEMPLATE/ERROR']}"
+            elsif swap && img_state != 'READY'
+                raise ImageImportError,
+                      "Image #{img.id} (#{img_name}) is not READY (#{img_state}), so #{d} was not moved into it."
             elsif img_state != 'READY'
                 puts 'Image did not become ready in time.'
                 puts 'Image Short State: ' + img.short_state_str
+            end
+
+            if swap
+                rc = img.info
+                raise ImageImportError, "Unable to read image #{img.id}: #{rc.message}" if OpenNebula.is_error?(rc)
+
+                source = img['SOURCE'].to_s
+                raise ImageImportError, "Image #{img.id} (#{img_name}) has no SOURCE to move #{d} to." if source.empty?
+
+                rename_into_image(d, source)
+                # Recorded at once, so that a failure from here on moves it back.
+                swapped << [img.id, source, d]
+                puts "Moved #{d} into image #{img.id} (#{source})."
+                own_for_datastore(source)
+
+                if guest_info
+                    rc = img.chtype('OS')
+                    if OpenNebula.is_error?(rc)
+                        raise ImageImportError, "Unable to make image #{img.id} an OS image: #{rc.message}"
+                    end
+                end
             end
 
             ready_wait_seconds = Time.now - import_t0
@@ -3648,8 +3857,9 @@ class OneSwapHelper < OpenNebulaHelper::OneHelper
                 puts "OpenNebula import for image #{i}: #{format_mib(import_bytes.to_f / (1024 * 1024))} " \
                      "in #{format_duration(import_seconds)} (#{import_mib_s.round(2)} MiB/s)"
             end
-            # The timings of a copy still running would overstate its speed.
-            if @options[:http_transfer] || img_state != 'READY'
+            # The timings of a copy still running would overstate its speed,
+            # and a moved disk was not copied at all.
+            if @options[:http_transfer] || swap || img_state != 'READY'
                 import_metrics << {
                     'disk' => d,
                     'customization_seconds' => customization_seconds
@@ -3680,7 +3890,11 @@ class OneSwapHelper < OpenNebulaHelper::OneHelper
         stop_http_transfer_server(server_thread) if server_thread
         # Also when package injection exits for a Windows guest. After a signal,
         # the copies still running are not waited for.
-        delete_one_images(created, :wait => !e.is_a?(SignalException)) if created && !created.empty?
+        if created && !created.empty?
+            # Deleting an image deletes its file: moved disks go back first.
+            created -= restore_swapped_disks(swapped) if swapped && !swapped.empty?
+            delete_one_images(created, :wait => !e.is_a?(SignalException))
+        end
         raise
     end
 
@@ -4475,9 +4689,9 @@ GUESTFISH
         when 'blueprints'
             list_shift_blueprints(options)
         when 'vms'
-            # With Shift configured, "vms" means the VMs a blueprint would
-            # convert. Datacenters and clusters are vCenter concepts and stay
-            # on the vCenter path either way.
+            # With Shift configured, "vms" means the VMs Shift sees at the
+            # source site, or those a blueprint would convert. Datacenters and
+            # clusters are vCenter concepts and stay on the vCenter path.
             if options[:shift]
                 list_shift_vms(options)
             else
@@ -4489,15 +4703,39 @@ GUESTFISH
     end
 
     # List the VMs a Shift blueprint covers -- everything one execution of it
-    # would convert, and therefore everything importable from it.
+    # would convert, and therefore everything importable from it. Without a
+    # blueprint, the VMs Shift sees at the source site of --vcenter.
     #
     # @param options [Hash] User CLI options
     def list_shift_vms(options)
-        require_shift_listing_options!(options, :shift_blueprint)
+        return list_shift_source_vms(options) unless options[:shift_blueprint]
+
+        require_shift_listing_options!(options)
 
         @vobject = VOBJECT::SHIFT_VM
 
         vms = new_netapp_shift(options).blueprint_vms(options[:shift_blueprint])
+
+        if options[:name]
+            vms = vms.select {|vm| vm[:name].to_s.include?(options[:name]) }
+        end
+
+        format_list.show(vms, options)
+    rescue NetAppShift::Error => e
+        raise e.message
+    end
+
+    # The VMs a batch can be picked from, with the resource group already
+    # holding each, if any: a VM can only be in one.
+    #
+    # @param options [Hash] User CLI options
+    def list_shift_source_vms(options)
+        require_shift_listing_options!(options, :vcenter)
+
+        @vobject = VOBJECT::SHIFT_SOURCE_VM
+
+        shift = new_netapp_shift(options)
+        vms   = shift.source_vm_summaries(shift.conversion_sites(options[:vcenter]))
 
         if options[:name]
             vms = vms.select {|vm| vm[:name].to_s.include?(options[:name]) }
@@ -4614,6 +4852,51 @@ GUESTFISH
         raise e.message
     end
 
+    # Create the Shift resource group and blueprint converting exactly these
+    # VMs, so that one execution converts the whole batch in parallel.
+    #
+    # @param names [Array<String>] the VMs, all on one datastore
+    # @param options [Hash] CLI options (shift server/credentials, vcenter)
+    # @return [String] the id of the new blueprint
+    def shift_create_blueprint(names, options)
+        apply_verbosity(options)
+        @options = options
+        # Before anything is created on Shift, as the execution checks too.
+        check_one_connectivity
+        local_path_image_allocation_preflight!
+
+        shift = new_netapp_shift(options)
+        # Sites missing on Shift are created from the vCenter OneSwap reads
+        # VMs from, and the ONTAP when it is given.
+        vcenter = connection_options('vm', options)
+        ontap = if options[:shift_ontap]
+                    { :endpoint => options[:shift_ontap], :user => options[:shift_ontap_user],
+                      :password => options[:shift_ontap_pass] }
+                end
+        sites = shift.ensure_conversion_sites(
+            { :endpoint => vcenter[:host], :user => vcenter[:user], :password => vcenter[:password] },
+            ontap
+        )
+        name  = "oneswap-#{Time.now.strftime('%Y%m%d-%H%M%S')}"
+
+        puts "Creating a Shift blueprint for #{names.length} VM(s), from site "\
+             "'#{sites[:source_name]}' to '#{sites[:target_name]}'..."
+
+        created = shift.create_conversion_blueprint(name, sites, names,
+                                                    :volume => options[:shift_volume])
+
+        puts "Created resource group '#{created[:resource_group_name]}' and blueprint "\
+             "'#{created[:blueprint_name]}' (#{created[:blueprint_id]}).".green
+        puts "Shift writes the converted disks to the root of #{created[:export]} "\
+             "(datastore '#{created[:datastore]}'); --shift-mount must be that export."
+        puts 'Neither is deleted afterwards. To convert these VMs again, delete the '\
+             'resource group in the Shift UI first.'
+
+        created[:blueprint_id]
+    rescue NetAppShift::Error => e
+        raise e.message
+    end
+
     # Trigger the Shift blueprint execution and block until it completes.
     # Called once per invocation, before the per-VM import loop: one
     # execution converts every VM in the blueprint's resource group(s).
@@ -4700,7 +4983,8 @@ GUESTFISH
             :server   => options[:shift],
             :username => options[:shift_user],
             :password => options[:shift_pass],
-            :logger   => @logger
+            :logger   => @logger,
+            :verify_tls => options[:shift_verify_cert] ? true : false
         )
     end
 

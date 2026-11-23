@@ -281,14 +281,18 @@ OneSwap still gathers VM properties from vCenter, runs the guest
 customization (context, VirtIO, QEMU Guest Agent) and creates the OpenNebula
 images and template.
 
-Prerequisites, all created in the Shift UI beforehand:
+Prerequisites:
 
-- A source site (vCenter + ONTAP) and a destination site.
-- One or more resource groups containing the VMs to convert.
-- A blueprint (DR plan) referencing those resource groups.
+- Two sites: a source site (the vCenter OneSwap gets as `--vcenter`, matched by
+  name or address, plus its ONTAP), and a destination site with
+  hypervisor KVM on the same ONTAP. OneSwap uses them if they exist, and
+  creates whichever is missing when given the ONTAP cluster management address
+  and credentials (`--shift-ontap`, `--shift-ontap-user`, `--shift-ontap-pass`);
+  the source site gets the `--vcenter` credentials. They can also be created in
+  the Shift UI.
 - The source NFS datastore mounted locally on the OneSwap host
   (`--shift-mount`); Shift writes `<vm-name>.qcow2` (plus
-  `<vm-name>_1.qcow2`, ... for additional disks) next to each VM folder.
+  `<vm-name>_1.qcow2`, ... for additional disks) at the root of its volume.
 - `virt-v2v-in-place` installed on the conversion host. **NOTE:** You may need
   to add `/usr/libexec` to your path after installing this package.
 - vCenter credentials, same as any other conversion mode: the VM properties,
@@ -326,18 +330,43 @@ qcow2 files from the mount, so power state and snapshots are irrelevant. That
 is why the powered-off/no-snapshot preconditions the other modes enforce are
 skipped in Shift mode — and Shift's own clone leaves a snapshot behind anyway.
 
+For each batch, OneSwap creates a resource group and a blueprint holding
+exactly the requested VMs (named `oneswap-<date>-<time>-rg` and `-bp`), so
+that one execution converts them all in parallel. A single VM gets a blueprint
+of its own. How many VMs go in a batch is up to you; OneSwap sets no limit.
+OneSwap deletes nothing afterwards: the resource group, the blueprint and the
+converted disks stay until you remove them in the Shift UI.
+
+The VMs of a batch must all be on one NFS datastore, since `--shift-mount`
+covers one. Shift writes to the root of the ONTAP volume behind it; OneSwap
+takes the volume name from the end of its NFS path, or from `--shift-volume`
+when the volume is mounted elsewhere than its default junction path. A VM can
+be in one resource group only, so converting it again means deleting the
+group holding it first.
+
 ```
 # Unless you define these in the config file
-SOPTS='--shift https://<shift-ip> --shift-user admin --shift-pass ...'
+SOPTS='--shift https://<shift-ip> --shift-user admin --shift-pass ... --shift-mount /mnt/shift'
 
+# Which VMs Shift sees, and the resource group already holding any of them
+oneswap list vms $SOPTS --vcenter <vcenter>
+
+# Create a blueprint for these VMs, convert them in one execution, and import them
+oneswap convert $VOPTS $SOPTS --vms vm-web-01,vm-db-01
+oneswap convert $VOPTS $SOPTS --vm-list wave1.txt
+```
+
+A blueprint built in the Shift UI can still be run instead, with
+`--shift-blueprint`:
+
+```
 # Which blueprints exist, and how many VMs each covers
 oneswap list blueprints $SOPTS
 
 # Which VMs a blueprint named bp1 would convert
 oneswap list vms $SOPTS --shift-blueprint bp1
 
-# These values are also in the config file
-SOPTS="$SOPTS --shift-blueprint bp1 --shift-mount /mnt/shift"
+SOPTS="$SOPTS --shift-blueprint bp1"
 
 # Convert and import every VM in the blueprint
 oneswap convert $VOPTS $SOPTS
@@ -359,23 +388,58 @@ oneswap convert alpine-vm $VOPTS $SOPTS --shift-skip-morph
 ```
 
 After the disks are converted, OneSwap runs `virt-v2v-in-place` on them to
-install virtio drivers and fix the initramfs and bootloader for KVM. virt-v2v
-only recognises guests it has support for, and rejects the rest with
-`virt-v2v is unable to convert this guest type`. Alpine is an example. Guests
-like that usually boot on KVM unmodified because virtio is already built in,
-so `--shift-skip-morph` imports the converted disks as they are. OneSwap names
-the flag in the error when it hits that case.
+install virtio drivers and fix the initramfs and bootloader for KVM. If that
+fails, OneSwap prints a warning with the command that failed and its error,
+and imports the disks without the morph so that you can fix the guest by
+hand; `--shift-strict-morph` fails the VM instead. virt-v2v only recognises
+guests it has support for, and rejects the rest with `virt-v2v is unable to
+convert this guest type`. Alpine is an example. Guests like that usually boot
+on KVM unmodified because virtio is already built in, so `--shift-skip-morph`
+imports the converted disks as they are, without trying.
+
+### Importing without a copy
+
+By default OpenNebula copies each converted disk into the image datastore.
+When OneSwap runs on the OpenNebula front-end and the image datastore's
+directory is on the Shift mount, it moves the disks into their images
+instead: it creates an empty persistent qcow2 image of each disk's exact size,
+then renames the disk over it. A rename takes no time at any size.
+
+A rename only works within one mount (and ONTAP refuses it across qtrees), so
+the datastore directory has to be a plain directory on the Shift mount, linked
+into place, not a second mount:
+
+```
+mount <ontap-lif>:/<volume> /mnt/shift            # the one mount, volume root
+mkdir -p /mnt/shift/one/100                        # plain directory, not a qtree
+ln -s /mnt/shift/one/100 /var/lib/one/datastores/100
+```
+
+The image datastore must use `DS_MAD=fs`. Only the front-end needs the mount;
+the KVM hosts get the images through the datastore's transfer driver, as
+usual. OneSwap checks all of this before each VM, by renaming a probe file,
+and imports by copy otherwise, printing why. Over `http_transfer` it always
+copies. If an import fails after a disk was moved, the disk is moved back
+before the images are deleted.
 
 Notes:
 
 - A blueprint execution converts **every** VM in its resource group(s), in
-  parallel, regardless of which VMs are then imported. Keep blueprints
-  aligned with what you intend to import — `oneswap list blueprints` and
-  `oneswap list vms --shift-blueprint <name>` show what you are committing to
-  before you run anything.
+  parallel, regardless of which VMs are then imported. With a blueprint from
+  the Shift UI, keep it aligned with what you intend to import — `oneswap list
+  blueprints` and `oneswap list vms --shift-blueprint <name>` show what you
+  are committing to before you run anything.
 - `oneswap list vms` reads from Shift whenever `--shift` (or `:shift:` in the
   config file) is set, and from vCenter otherwise. `list datacenters` and
   `list clusters` are vCenter concepts and always use vCenter.
+- A requested VM Shift has not discovered yet (created after the source site
+  was last discovered) makes OneSwap rediscover the source site once.
+- Shift appliances ship self-signed certificates, so OneSwap accepts them by
+  default. `--shift-verify-cert` verifies the appliance's certificate against
+  the system trust store instead (add a private CA with `update-ca-trust` or
+  `update-ca-certificates`, or point `SSL_CERT_FILE` at a bundle), and makes
+  the sites OneSwap creates have Shift verify vCenter's and ONTAP's
+  certificates too, against Shift's own trust store.
 - One execution serves every later `oneswap convert` against that blueprint.
   OneSwap checks the blueprint state first and, if it has already converted,
   reuses the disks on the mount instead of executing again. Shift rejects a
@@ -388,6 +452,7 @@ Notes:
   files on the datastore in place, there is no local copy. To regenerate a disk,
   re-run the blueprint in the Shift UI; re-importing an already imported VM
   without regenerating it is unsupported (the guest would be morphed twice).
+  Disks moved into their images are no longer on the mount to re-import.
 - The wait for the blueprint execution runs until it finishes; interrupt
   with Ctrl+C or bound it with `:shift_wait_timeout:` in `oneswap.yaml`.
 - `--shift` cannot be combined with `--delta`, `--hybrid`, `--custom`,

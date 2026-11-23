@@ -18,6 +18,7 @@ require 'json'
 require 'logger'
 require 'net/http'
 require 'openssl'
+require 'socket'
 require 'uri'
 
 # NetApp Shift Toolkit client for OneSwap.
@@ -31,10 +32,13 @@ require 'uri'
 #   3700  setup      -- sites, resource groups, blueprints, compliance
 #   3704  recovery   -- executions and job steps
 #
-# The division of labour with the Shift UI is deliberate: an operator creates
-# the source site, destination site, resource group(s) and blueprint by hand,
-# which is how they choose which wave of VMs moves when. OneSwap only runs a
-# blueprint and imports what comes out, and never writes to the setup side.
+# The source site (vCenter plus its ONTAP) and the KVM target site are found,
+# or created once given the ONTAP credentials (#ensure_conversion_sites). Per
+# batch, OneSwap either runs a blueprint the operator built in the Shift UI, or
+# creates a resource group and blueprint for exactly the VMs it was asked to
+# convert (#create_conversion_blueprint). It never deletes
+# anything: converted disks and Shift's record of them stay until someone
+# removes them in the Shift UI.
 #
 #   shift = NetAppShift::Helper.new(
 #       :server   => 'https://10.0.0.5',
@@ -73,7 +77,7 @@ module NetAppShift
     # successfully. For OneSwap that is a no-op rather than a failure: the
     # disks it wants are already on the datastore. Clearing the previous
     # execution is a Shift UI action (NetApp ship removeBpJobs.ps1 for it);
-    # OneSwap stays read-only against that API.
+    # OneSwap does not clear executions.
     class AlreadyExecuted < OperationError; end
 
     # Shift refuses to convert while any VM in the blueprint is running,
@@ -115,6 +119,29 @@ module NetAppShift
         PATH_BLUEPRINTS       = '/api/setup/drplan'.freeze
         PATH_RESOURCE_GROUPS  = '/api/setup/protectionGroup'.freeze
         PATH_BLUEPRINT_STATUS = '/api/recovery/drplan/status'.freeze
+        PATH_VMS              = '/api/setup/vm'.freeze
+        # Documented in the spec; not yet exercised against an appliance.
+        PATH_SOURCE_DISCOVERY = '/api/setup/source/discovery'.freeze
+
+        def self.path_site(site_id)
+            "#{PATH_SITES}/#{site_id}"
+        end
+
+        def self.path_source_vms(site_id, virt_env_id)
+            "#{PATH_VMS}?siteId=#{site_id}&virtEnvId=#{virt_env_id}"
+        end
+
+        def self.path_resources(site_id, virt_env_id)
+            "#{PATH_SITES}/#{site_id}/virtEnv/#{virt_env_id}/resource"
+        end
+
+        def self.path_source_discovery(site_id, virt_env_id)
+            "#{PATH_SOURCE_DISCOVERY}?siteId=#{site_id}&virtEnvId=#{virt_env_id}"
+        end
+
+        def self.path_discovery_steps(discovery_id)
+            "#{PATH_SOURCE_DISCOVERY}/#{discovery_id}/steps"
+        end
 
         def self.path_compliance_request(blueprint_id)
             "/api/setup/compliance/drplan/#{blueprint_id}/checkrequest?async=true"
@@ -142,6 +169,19 @@ module NetAppShift
         # when its "Continue" prompt is accepted.
         ERR_VMS_POWERED_ON = 'ERSCSTEX022'.freeze
 
+        # What the resource group and blueprint OneSwap creates carry. Taken
+        # from a conversion plan built in the Shift UI and read back from the
+        # appliance (Nov 2026), so they match what the UI itself stores.
+        MIGRATION_MODE     = 'clone_based_conversion'.freeze
+        SNAPSHOT_TYPE      = 'clone'.freeze
+        TARGET_DISK_FORMAT = 'qcow'.freeze
+        # The UI's "Custom" qtree choice. With the volume name as the path it
+        # means the volume root, which is where Shift writes <vm>.qcow2.
+        QTREE_CUSTOM       = 'custom'.freeze
+        # The boot order the UI stores by default. A conversion boots nothing,
+        # so the value does not matter beyond being accepted.
+        BOOT_ORDER         = 3
+
         DEFAULTS = {
             # Per-request socket timeouts.
             :http_timeout             => 30,
@@ -153,7 +193,11 @@ module NetAppShift
             :compliance_poll_interval => 5,
             :compliance_poll_limit    => 24,
             # How often to re-check a running execution.
-            :status_poll_interval     => 30
+            :status_poll_interval     => 30,
+            # Re-reading the source vCenter, when a requested VM is not known
+            # to Shift yet.
+            :discovery_timeout        => 1800,
+            :discovery_poll_interval  => 10
         }.freeze
 
         attr_reader :logger, :server
@@ -165,6 +209,9 @@ module NetAppShift
         # @option options :password [String]
         # @option options :logger   [Logger]
         # @option options :timeouts [Hash] overrides for DEFAULTS
+        # @option options :verify_tls [Boolean] verify the appliance's
+        #   certificate, and have the sites OneSwap creates verify vCenter's
+        #   and ONTAP's; by default self-signed certificates are accepted
         def initialize(options = {})
             @server   = normalize_server(options[:server])
             @username = options[:username].to_s
@@ -176,6 +223,7 @@ module NetAppShift
 
             @logger   = options[:logger] || self.class.stdout_logger
             @timeouts = DEFAULTS.merge(options[:timeouts] || {})
+            @verify_tls = options[:verify_tls] ? true : false
         end
 
         def self.stdout_logger
@@ -260,6 +308,206 @@ module NetAppShift
                         end.compact
                     }
                 end
+            end
+        end
+
+        # ------------------------------------------------------------------ #
+        # Building a blueprint                                                #
+        # ------------------------------------------------------------------ #
+
+        # The source site of the vCenter OneSwap reads VMs from, and the KVM
+        # target site on the same ONTAP. Read only: see #ensure_conversion_sites
+        # to create them.
+        #
+        # @param vcenter [String] the vCenter host, as given to --vcenter; it
+        #   matches the endpoint the source site was registered with by name
+        #   or by address
+        # @return [Hash] :source_site, :source_virt_env, :source_name,
+        #   :target_site, :target_virt_env, :target_name
+        def conversion_sites(vcenter)
+            api_session do |sid|
+                sites = load_sites(sid)
+                source, source_env = find_source_site(sites, vcenter)
+                raise OperationError, missing_source_message(sites, vcenter) unless source
+
+                target = find_target_site(sites, source)
+                raise OperationError, missing_target_message(sites, source) unless target
+
+                site_ids(source, source_env, target)
+            end
+        end
+
+        # #conversion_sites, creating whichever site is missing. Sites that
+        # exist are used as they are, so this is safe to run every time.
+        #
+        # @param vcenter [Hash] :endpoint, :user, :password -- the vCenter
+        #   OneSwap already reads VMs from
+        # @param ontap [Hash, nil] :endpoint, :user, :password of the ONTAP
+        #   behind the datastores; without it, a missing site is an error
+        # @return [Hash] as #conversion_sites
+        def ensure_conversion_sites(vcenter, ontap = nil)
+            api_session do |sid|
+                sites = load_sites(sid)
+                source, source_env = find_source_site(sites, vcenter[:endpoint])
+
+                unless source
+                    unless ontap
+                        raise OperationError,
+                              "#{missing_source_message(sites, vcenter[:endpoint])} #{CREATE_SITES_HINT}"
+                    end
+
+                    create_site(sid, source_site_payload(vcenter, ontap))
+                    sites = load_sites(sid)
+                    source, source_env = find_source_site(sites, vcenter[:endpoint])
+                    raise OperationError, missing_source_message(sites, vcenter[:endpoint]) unless source
+                end
+
+                target = find_target_site(sites, source)
+
+                unless target
+                    unless ontap
+                        raise OperationError, "#{missing_target_message(sites, source)} #{CREATE_SITES_HINT}"
+                    end
+
+                    # Created on another ONTAP, it would never match, and be
+                    # created again on every run.
+                    unless storage_endpoints(source).any? {|e| same_host?(e, ontap[:endpoint]) }
+                        raise OperationError,
+                              "--shift-ontap #{ontap[:endpoint]} is not the ONTAP of source site " \
+                              "'#{source['name']}' (#{storage_endpoints(source).join(', ')}); " \
+                              'pass that one to create its KVM target site.'
+                    end
+
+                    create_site(sid, target_site_payload(ontap))
+                    target = find_target_site(load_sites(sid), source)
+                    raise OperationError, missing_target_message(sites, source) unless target
+                end
+
+                site_ids(source, source_env, target)
+            end
+        end
+
+        # VMs Shift has discovered at the source site. Each carries
+        # 'protected' (already in a resource group) and
+        # providerParams.vmDisks[] with each disk's datastoreName.
+        #
+        # @param sites [Hash] from #conversion_sites
+        # @return [Array<Hash>]
+        def source_vms(sites)
+            api_session do |sid|
+                api_list(sid, SETUP_PORT,
+                         self.class.path_source_vms(sites[:source_site], sites[:source_virt_env]))
+            end
+        end
+
+        # The source VMs, for choosing which to convert.
+        #
+        # @return [Array<Hash>] :name, :state, :disks, :resource_group
+        def source_vm_summaries(sites)
+            api_session do |sid|
+                groups = resource_groups_by_vm(sid)
+
+                source_vms(sites).map do |vm|
+                    { :name           => vm['name'],
+                      :state          => vm['powerState'],
+                      :disks          => Array(vm.dig('providerParams', 'vmDisks')).length,
+                      :resource_group => groups[vm['_id']] }
+                end
+            end
+        end
+
+        # Re-read the source vCenter, so that VMs created since Shift last
+        # looked show up. Blocks until the discovery finishes.
+        #
+        # TODO(lab): path and response from the spec only; confirm the POST
+        # answers {"_id"} and the steps use the usual 4/5 states.
+        #
+        # @return [String] the discovery id
+        def rediscover_source(sites, timeout: nil)
+            timeout  = (timeout || @timeouts[:discovery_timeout]).to_f
+            interval = @timeouts[:discovery_poll_interval].to_f
+
+            api_session do |sid|
+                started = api_post(sid, SETUP_PORT,
+                                   self.class.path_source_discovery(sites[:source_site],
+                                                                    sites[:source_virt_env]))
+                id = started['_id']
+
+                raise OperationError, 'Shift accepted the discovery but returned no id' if id.nil?
+
+                @logger.info("NetApp Shift: discovering source site '#{sites[:source_name]}' (#{id})")
+                deadline = Time.now + timeout
+
+                loop do
+                    steps = Array(api_get(sid, SETUP_PORT, self.class.path_discovery_steps(id))['steps'])
+
+                    case classify_steps(steps)
+                    when :complete
+                        break id
+                    when :failed
+                        failed = steps.select {|s| s['status'] == STATE_FAILED }
+                                      .map {|s| s['description'] }.compact
+                        raise OperationError,
+                              "Shift discovery of source site '#{sites[:source_name]}' failed" \
+                              "#{failed.empty? ? '' : " at: #{failed.join(', ')}"}"
+                    end
+
+                    if Time.now >= deadline
+                        raise OperationError,
+                              "Shift discovery of source site '#{sites[:source_name]}' did not " \
+                              "finish within #{timeout.round}s"
+                    end
+
+                    sleep interval
+                end
+            end
+        end
+
+        # Create a resource group and a blueprint that convert exactly these
+        # VMs, so one execution converts them all in parallel. Nothing is
+        # deleted afterwards.
+        #
+        # Shift writes the converted disks to the root of the ONTAP volume
+        # behind the VMs' datastore. One OneSwap run imports from one mount,
+        # so the VMs must all sit on one datastore.
+        #
+        # @param name [String] base name: "<name>-rg" and "<name>-bp" are created
+        # @param sites [Hash] from #conversion_sites
+        # @param vm_names [Array<String>]
+        # @param volume [String, nil] ONTAP volume of that datastore. By
+        #   default the last component of its NFS path, which is the volume
+        #   name when it is mounted at its default junction path.
+        # @return [Hash] :blueprint_id, :blueprint_name, :resource_group_id,
+        #   :resource_group_name, :datastore, :export
+        def create_conversion_blueprint(name, sites, vm_names, volume: nil)
+            # Resolved first and on their own sessions: a rediscovery can run
+            # for a while.
+            vms = resolve_source_vms(sites, vm_names)
+
+            api_session do |sid|
+                ensure_unprotected!(sid, vms)
+                mapping, export = qtree_mapping(sid, sites, vms, volume)
+
+                rg_name = "#{name}-rg"
+                bp_name = "#{name}-bp"
+
+                rg_id = create_resource_group(sid, rg_name, sites, vms, mapping)
+
+                begin
+                    bp_id = create_blueprint(sid, bp_name, sites, rg_id, vms)
+                rescue Error => e
+                    # The group now holds the VMs, and a VM can only be in one.
+                    raise OperationError,
+                          "#{e.message}\nResource group '#{rg_name}' was created and holds " \
+                          "#{vm_names.join(', ')}; delete it in the Shift UI before retrying."
+                end
+
+                { :blueprint_id        => bp_id,
+                  :blueprint_name      => bp_name,
+                  :resource_group_id   => rg_id,
+                  :resource_group_name => rg_name,
+                  :datastore           => mapping.first['datastoreName'],
+                  :export              => export }
             end
         end
 
@@ -546,9 +794,12 @@ module NetAppShift
                   "#{(limit * interval).round}s"
         end
 
+        # By id or by name. Names are not unique on the appliance, so the
+        # blueprints OneSwap creates are referred to by id.
         def find_blueprint(session_id, blueprint_name)
             all       = api_list(session_id, SETUP_PORT, PATH_BLUEPRINTS)
-            blueprint = all.find {|bp| bp['name'] == blueprint_name }
+            blueprint = all.find {|bp| bp['_id'] == blueprint_name } ||
+                        all.find {|bp| bp['name'] == blueprint_name }
 
             if blueprint.nil?
                 known = all.map {|bp| bp['name'] }.compact
@@ -558,6 +809,397 @@ module NetAppShift
             end
 
             blueprint
+        end
+
+        CREATE_SITES_HINT = 'Create it in the Shift UI, or pass --shift-ontap, --shift-ontap-user ' \
+                            'and --shift-ontap-pass to let OneSwap create it.'.freeze
+
+        # Every site, in detail: only the detail carries the environments.
+        def load_sites(session_id)
+            api_list(session_id, SETUP_PORT, PATH_SITES).map do |site|
+                api_get(session_id, SETUP_PORT, self.class.path_site(site['_id']))
+            end
+        end
+
+        def site_ids(source, source_env, target)
+            { :source_site     => source['_id'],
+              :source_virt_env => source_env['_id'],
+              :source_name     => source['name'],
+              :target_site     => target['_id'],
+              :target_virt_env => target['virtualizationEnvironments'].first['_id'],
+              :target_name     => target['name'] }
+        end
+
+        # The vmware source site with a vCenter at this endpoint, and that
+        # vCenter's environment in it; nil if there is none.
+        def find_source_site(sites, vcenter)
+            matches = sites.filter_map do |site|
+                next unless site['hypervisor'] == 'vmware' && site_purpose(site) == 'source'
+
+                env = Array(site['virtualizationEnvironments']).find do |ve|
+                    same_host?(ve.dig('credentials', 'endPoint'), vcenter)
+                end
+                [site, env] if env
+            end
+
+            if matches.length > 1
+                raise OperationError,
+                      "Several Shift source sites have vCenter #{vcenter}: " \
+                      "#{matches.map {|site, _| site['name'] }.join(', ')}. Remove the extra ones."
+            end
+
+            matches.first
+        end
+
+        # The KVM target site using the same ONTAP as the source site; nil if
+        # there is none. Shift converts on the source volume, so the target
+        # has nothing else to offer: its KVM environment has no endpoint or
+        # credentials.
+        def find_target_site(sites, source)
+            ontap   = storage_endpoints(source)
+            matches = sites.select do |site|
+                site['hypervisor'] == 'kvm' && site_purpose(site) == 'target' &&
+                    !Array(site['virtualizationEnvironments']).empty? &&
+                    storage_endpoints(site).any? {|e| ontap.any? {|o| same_host?(e, o) } }
+            end
+
+            if matches.length > 1
+                raise OperationError,
+                      "Several KVM target sites use the ONTAP of source site '#{source['name']}': " \
+                      "#{matches.map {|site| site['name'] }.join(', ')}. Remove the extra ones."
+            end
+
+            matches.first
+        end
+
+        def missing_source_message(sites, vcenter)
+            "No Shift source site has vCenter #{vcenter}. Source sites: " \
+                "#{describe_sites(sites, 'source')}."
+        end
+
+        def missing_target_message(sites, source)
+            'No Shift target site with hypervisor KVM uses the ONTAP of source site ' \
+                "'#{source['name']}' (#{storage_endpoints(source).join(', ')}). " \
+                "Target sites: #{describe_sites(sites, 'target')}."
+        end
+
+        # As NetApp's client creates a source site. Shift checks the vCenter
+        # and ONTAP certificates only with :verify_tls; otherwise it accepts
+        # self-signed ones, as on the sites the Shift UI created.
+        #
+        # TODO(lab): with verification on, which trust store Shift checks
+        # against (it runs on Node.js on Windows, which may not use the
+        # Windows store).
+        def source_site_payload(vcenter, ontap)
+            { 'name'                       => "oneswap-vcenter-#{vcenter[:endpoint]}",
+              'connectorId'                => connector_id,
+              'sitePurpose'                => { '_id' => '1' },
+              'location'                   => { '_id' => '1' },
+              'virtualizationEnvironments' => [{
+                  'provider'    => { '_id' => '1' },
+                  'version'     => '7',
+                  'credentials' => { 'endPoint'          => vcenter[:endpoint],
+                                     'loginId'           => vcenter[:user],
+                                     'password'          => vcenter[:password],
+                                     'skipSSLValidation' => !@verify_tls }
+              }],
+              'storageEnvironments'        => [ontap_environment(ontap)],
+              'sddcEnvironments'           => [],
+              'storageType'                => 'ontap_nfs',
+              'hypervisor'                 => 'vmware' }
+        end
+
+        # NetApp's client only creates Hyper-V targets. This is its payload
+        # with the KVM environment the UI created: provider 4, version "7",
+        # and an empty endpoint.
+        #
+        # TODO(lab): not yet sent to an appliance.
+        def target_site_payload(ontap)
+            { 'name'                       => "oneswap-kvm-#{ontap[:endpoint]}",
+              'connectorId'                => connector_id,
+              'sitePurpose'                => { '_id' => '2' },
+              'location'                   => { '_id' => '1' },
+              'virtualizationEnvironments' => [{
+                  'provider'    => { '_id' => '4' },
+                  'version'     => '7',
+                  'credentials' => { 'endPoint' => '' }
+              }],
+              'storageEnvironments'        => [ontap_environment(ontap)],
+              'sddcEnvironments'           => [],
+              'storageType'                => 'ontap_nfs',
+              'hypervisor'                 => 'kvm' }
+        end
+
+        def ontap_environment(ontap)
+            { 'provider'    => { '_id' => '2' },
+              'version'     => '9',
+              'credentials' => { 'endPoint'          => ontap[:endpoint],
+                                 'loginId'           => ontap[:user],
+                                 'password'          => ontap[:password],
+                                 'skipSSLValidation' => !@verify_tls } }
+        end
+
+        # TODO(lab): whether creating a source site also starts its discovery.
+        # If it does not, the first conversion's VM lookup rediscovers it.
+        def create_site(session_id, payload)
+            response = api_post(session_id, SETUP_PORT, PATH_SITES, :body => payload)
+
+            created_id(session_id, response, PATH_SITES, payload['name'], 'site')
+        end
+
+        # From the tenant in the login response. The appliance has a single
+        # connector, whose id is the literal "connector_id".
+        def connector_id
+            return @connector_id if @connector_id
+
+            raise OperationError, 'Shift session: the login response lists no connector'
+        end
+
+        def site_purpose(site)
+            site.dig('sitePurpose', 'key')
+        end
+
+        # Whether two endpoints are the same host, by name or by address: a
+        # site registered by IP address must still match a vCenter given by
+        # name, or OneSwap would create a second site for it.
+        def same_host?(a, b)
+            a = a.to_s.strip.downcase
+            b = b.to_s.strip.downcase
+            return false if a.empty? || b.empty?
+            return true if a == b
+
+            !(host_addresses(a) & host_addresses(b)).empty?
+        end
+
+        def host_addresses(host)
+            @host_addresses ||= {}
+            @host_addresses[host] ||= Addrinfo.getaddrinfo(host, nil).map(&:ip_address).uniq
+        rescue SocketError
+            @host_addresses[host] = []
+        end
+
+        def storage_endpoints(site)
+            Array(site['storageEnvironments']).map do |se|
+                se.dig('credentials', 'endPoint').to_s.strip.downcase
+            end.reject(&:empty?)
+        end
+
+        # "name (endpoint)" for each site of a purpose, for error messages.
+        def describe_sites(sites, purpose)
+            list = sites.select {|site| site_purpose(site) == purpose }.map do |site|
+                ends = Array(site['virtualizationEnvironments'])
+                       .map {|ve| ve.dig('credentials', 'endPoint').to_s }
+                       .reject(&:empty?)
+                ends.empty? ? site['name'] : "#{site['name']} (#{ends.join(', ')})"
+            end
+
+            list.empty? ? '(none)' : list.join(', ')
+        end
+
+        # VM id => name of the resource group holding it.
+        def resource_groups_by_vm(session_id)
+            api_list(session_id, SETUP_PORT, PATH_RESOURCE_GROUPS).each_with_object({}) do |rg, acc|
+                Array(rg['vms']).each {|vm| acc[vm['_id']] = rg['name'] }
+            end
+        end
+
+        # The source VMs by name, in the order asked for. Shift only knows the
+        # VMs of its last discovery, so a VM it has not seen triggers one.
+        def resolve_source_vms(sites, names)
+            vms     = source_vms(sites)
+            missing = names - vms.map {|vm| vm['name'] }
+
+            unless missing.empty?
+                @logger.info("NetApp Shift: #{missing.join(', ')} not discovered yet")
+                rediscover_source(sites)
+
+                vms     = source_vms(sites)
+                missing = names - vms.map {|vm| vm['name'] }
+            end
+
+            unless missing.empty?
+                raise OperationError,
+                      "Shift does not see #{missing.join(', ')} at source site " \
+                      "'#{sites[:source_name]}', even after rediscovering it."
+            end
+
+            by_name    = vms.group_by {|vm| vm['name'] }
+            duplicates = names.select {|n| by_name[n].length > 1 }
+
+            unless duplicates.empty?
+                raise OperationError,
+                      "Several VMs at source site '#{sites[:source_name]}' are named " \
+                      "#{duplicates.join(', ')}; rename them in vCenter to convert them."
+            end
+
+            names.map {|n| by_name[n].first }
+        end
+
+        # A VM can be in one resource group only.
+        def ensure_unprotected!(session_id, vms)
+            held = vms.select {|vm| vm['protected'] }
+            return if held.empty?
+
+            groups = api_list(session_id, SETUP_PORT, PATH_RESOURCE_GROUPS)
+            plans  = api_list(session_id, SETUP_PORT, PATH_BLUEPRINTS)
+
+            list = held.map do |vm|
+                group = groups.find {|rg| Array(rg['vms']).any? {|v| v['_id'] == vm['_id'] } }
+                next vm['name'] unless group
+
+                # The blueprints of that group are what --shift-blueprint takes,
+                # such as the one an earlier run created for this batch.
+                bps = plans.select do |bp|
+                    Array(bp['protectionGroups']).any? {|rg| rg['_id'] == group['_id'] }
+                end.map {|bp| "'#{bp['name']}' (#{bp['_id']})" }
+
+                "#{vm['name']} (resource group '#{group['name']}'" \
+                    "#{bps.empty? ? '' : ", blueprint #{bps.join(', ')}"})"
+            end
+
+            raise OperationError,
+                  "Already in a Shift resource group: #{list.join(', ')}. A VM can only be in " \
+                  'one: convert it with --shift-blueprint and that group\'s blueprint, or delete ' \
+                  'the group in the Shift UI first.'
+        end
+
+        # Where Shift writes the converted disks: the root of the ONTAP volume
+        # behind the VMs' datastore.
+        #
+        # @return [Array] the datastoreQtreeMapping, and the NFS export
+        #   ("host:/path") the disks will be on
+        def qtree_mapping(session_id, sites, vms, volume)
+            # From the disks rather than the VM's datastores, which also list
+            # where a mounted ISO lives.
+            names = vms.flat_map do |vm|
+                Array(vm.dig('providerParams', 'vmDisks')).map {|d| d['datastoreName'] }
+            end.compact.uniq
+
+            if names.empty?
+                raise OperationError,
+                      "Shift reports no disks for #{vms.map {|vm| vm['name'] }.join(', ')}"
+            end
+
+            if names.length > 1
+                raise OperationError,
+                      "The disks of these VMs are on several datastores (#{names.join(', ')}). " \
+                      'Shift writes each datastore\'s disks to its own volume and --shift-mount ' \
+                      'covers one, so convert them in batches, one datastore each.'
+            end
+
+            resource = api_list(session_id, SETUP_PORT,
+                                self.class.path_resources(sites[:source_site], sites[:source_virt_env]))
+                       .find {|r| r['resourceType'] == 'datastore' && r['name'] == names.first }
+            type     = resource && resource.dig('providerParams', 'type')
+            storage  = (resource && resource.dig('providerParams', 'storage')) || {}
+
+            if type != 'NFS' || storage['remotePath'].to_s.empty?
+                raise OperationError,
+                      "Datastore '#{names.first}' is #{type ? "a #{type} datastore" : 'not known to Shift'}; " \
+                      'Shift converts from NFS datastores on ONTAP only.'
+            end
+
+            volume = (volume || File.basename(storage['remotePath'])).to_s
+
+            if volume.empty? || volume == '/'
+                raise OperationError,
+                      "Cannot tell the ONTAP volume of datastore '#{names.first}' from its NFS " \
+                      "path #{storage['remotePath']}; pass it with --shift-volume."
+            end
+
+            mapping = [{ 'datastoreName' => names.first,
+                         'volumeName'    => volume,
+                         'volumePath'    => volume,
+                         'qtreeName'     => QTREE_CUSTOM }]
+
+            [mapping, "#{storage['remoteHost']}:#{storage['remotePath']}"]
+        end
+
+        # Payload as the Shift UI stored it for a conversion group, plus the
+        # replication schedule NetApp's client sends (unused by a one-off
+        # conversion).
+        #
+        # TODO(lab): built from what the appliance returns, not from a POST
+        # the UI was seen sending. Compare with the UI's request body, in
+        # particular the qtree mapping.
+        def create_resource_group(session_id, name, sites, vms, mapping)
+            ids = vms.map {|vm| { '_id' => vm['_id'] } }
+
+            payload = {
+                'name'            => name,
+                'sourceSite'      => { '_id' => sites[:source_site] },
+                'sourceVirtEnv'   => { '_id' => sites[:source_virt_env] },
+                'vms'             => ids,
+                'bootOrder'       => { 'vms' => ids.map {|id| { 'vm' => id, 'order' => BOOT_ORDER } } },
+                'bootDelay'       => ids.map {|id| { 'vm' => id, 'delaySecs' => 0 } },
+                'scripts'         => [],
+                'migrationMode'   => MIGRATION_MODE,
+                'replicationPlan' => {
+                    'targetSite'            => { '_id' => sites[:target_site] },
+                    'targetVirtEnv'         => { '_id' => sites[:target_virt_env] },
+                    'snapshotType'          => SNAPSHOT_TYPE,
+                    'datastoreQtreeMapping' => mapping,
+                    'frequencyMins'         => '30',
+                    'retryCount'            => 3,
+                    'numSnapshotsToRetain'  => 2
+                }
+            }
+
+            response = api_post(session_id, SETUP_PORT, PATH_RESOURCE_GROUPS, :body => payload)
+
+            created_id(session_id, response, PATH_RESOURCE_GROUPS, name, 'resource group')
+        end
+
+        # A convert-only blueprint: no per-VM settings or network mappings,
+        # since nothing is built on the target, and no guest credentials.
+        #
+        # TODO(lab): empty vmSettings is what NetApp's client sends for a
+        # conversion; the UI filled them in per VM. Compare with the UI's
+        # request body.
+        def create_blueprint(session_id, name, sites, resource_group_id, vms)
+            ids = vms.map {|vm| { '_id' => vm['_id'] } }
+
+            payload = {
+                'name'             => name,
+                'sourceSite'       => { '_id' => sites[:source_site] },
+                'sourceVirtEnv'    => { '_id' => sites[:source_virt_env] },
+                'targetSite'       => { '_id' => sites[:target_site] },
+                'targetVirtEnv'    => { '_id' => sites[:target_virt_env] },
+                'rpoSeconds'       => 0,
+                'rtoSeconds'       => 0,
+                'protectionGroups' => [{ '_id' => resource_group_id }],
+                'bootOrder'        => {
+                    'protectionGroups' => [{ 'protectionGroup' => { '_id' => resource_group_id },
+                                             'order'           => BOOT_ORDER }],
+                    'vms'              => ids.map {|id| { 'vm' => id, 'order' => BOOT_ORDER } }
+                },
+                'vmSettings'       => [],
+                'mappings'         => [],
+                'ipConfig'         => { 'type' => 'do_not_config', 'targetNetworks' => [] },
+                'serviceAccounts'  => [],
+                # Skips Shift's in-guest preparation (removing VMware Tools and
+                # the like), which needs guest credentials. OneSwap prepares
+                # the guest itself.
+                'overridePrepareVM' => true,
+                'targetDiskFormat'  => TARGET_DISK_FORMAT
+            }
+
+            response = api_post(session_id, SETUP_PORT, PATH_BLUEPRINTS, :body => payload)
+
+            created_id(session_id, response, PATH_BLUEPRINTS, name, 'blueprint')
+        end
+
+        # The id of an object just created. NetApp's client reads '_id' off
+        # the response; if it is not there, the object is looked up by its
+        # name, which OneSwap makes unique.
+        def created_id(session_id, response, path, name, kind)
+            id = response.is_a?(Hash) ? response['_id'] : nil
+            id ||= api_list(session_id, SETUP_PORT, path).find {|o| o['name'] == name }&.dig('_id')
+
+            raise OperationError, "Shift accepted the #{kind} '#{name}' but returned no id" if id.nil?
+
+            @logger.info("NetApp Shift: created #{kind} '#{name}' (#{id})")
+            id
         end
 
         # Shift's URI is built as "<server>:<port>/api/...", so the value has
@@ -593,7 +1235,8 @@ module NetAppShift
 
             raise OperationError, 'Shift session: no session id in response' if sid.nil?
 
-            @session_id = sid
+            @session_id   = sid
+            @connector_id = Array(response.dig('tenant', 'connectors')).first&.dig('_id')
 
             begin
                 yield sid
@@ -618,20 +1261,37 @@ module NetAppShift
                         :session => session_id, :body => body, :timeout => timeout)
         end
 
-        # GET a paged setup collection and return its 'list'.
+        # GET a paged setup collection and return its 'list'. The appliance
+        # has returned whole collections so far (30 VMs in one page); the page
+        # size is not documented, so a short page is reported, not followed.
         def api_list(session_id, port, path)
-            Array(api_get(session_id, port, path)['list'])
+            response = api_get(session_id, port, path)
+            list     = Array(response['list'])
+            total    = response['totalCount']
+
+            if total.is_a?(Integer) && total > list.length
+                @logger.warn("NetApp Shift: #{path} returned #{list.length} of #{total} entries")
+            end
+
+            list
         end
 
-        # One JSON request. TLS verification is disabled to match NetApp's own
-        # client -- Shift appliances ship self-signed certificates.
+        # Shift appliances ship self-signed certificates, so by default they
+        # are accepted, as NetApp's own client does. With :verify_tls the
+        # certificate is checked against the system trust store, which also
+        # honours SSL_CERT_FILE and SSL_CERT_DIR.
+        def tls_verify_mode
+            @verify_tls ? OpenSSL::SSL::VERIFY_PEER : OpenSSL::SSL::VERIFY_NONE
+        end
+
+        # One JSON request.
         def api_request(method_class, port, path, body: nil, session: nil, timeout: nil)
             timeout = (timeout || @timeouts[:http_timeout]).to_i
             uri     = URI.parse("#{@server}:#{port}#{path}")
             http    = Net::HTTP.new(uri.host, uri.port)
 
             http.use_ssl      = uri.scheme == 'https'
-            http.verify_mode  = OpenSSL::SSL::VERIFY_NONE if http.use_ssl?
+            http.verify_mode  = tls_verify_mode if http.use_ssl?
             http.open_timeout = timeout
             http.read_timeout = timeout
 
@@ -649,7 +1309,13 @@ module NetAppShift
             response.body.to_s.empty? ? {} : JSON.parse(response.body)
         rescue JSON::ParserError => e
             raise OperationError, "Shift API #{path} returned invalid JSON: #{e.message}"
-        rescue SystemCallError, Net::OpenTimeout, Net::ReadTimeout, OpenSSL::SSL::SSLError => e
+        rescue OpenSSL::SSL::SSLError => e
+            hint = if @verify_tls
+                       ' Add the CA that signed the Shift certificate to the system trust store, ' \
+                           'or leave out --shift-verify-cert to accept self-signed certificates.'
+                   end
+            raise OperationError, "Shift API #{path} failed: #{e.class}: #{e.message}.#{hint}"
+        rescue SystemCallError, Net::OpenTimeout, Net::ReadTimeout => e
             raise OperationError, "Shift API #{path} failed: #{e.class}: #{e.message}"
         end
 
