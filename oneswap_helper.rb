@@ -1461,7 +1461,7 @@ class OneSwapHelper < OpenNebulaHelper::OneHelper
             cmd = base_cmd + opts.map {|c| c % vars }.join
             fallback_cmd = base_cmd + fallback_opts.map {|c| c % vars }.join
 
-        elsif guest_os.start_with?('alt', 'opensuse', 'sles', 'sled')
+        elsif guest_os.start_with?('alt', 'opensuse', 'sle')
             os = guest_os.start_with?('alt') ? 'alt' : 'opensuse'
             context_fullpath = detect_context_package(os)
             return false unless context_fullpath
