@@ -649,7 +649,9 @@ class GuestDiskCommandsTest < Minitest::Test
         error = assert_raises(RuntimeError) { helper.ensure_importable_shift_vms!(['web', "Bob's VM"], options) }
         assert_includes error.message, "/mnt/shift/Bob's VM"
 
-        assert_nil helper.ensure_importable_shift_vms!(["Bob's VM"], options.merge(:http_transfer => true))
+        h = helper
+        h.define_singleton_method(:vcenter_vm_names) { ["Bob's VM"] }
+        assert_nil h.ensure_importable_shift_vms!(["Bob's VM"], options.merge(:http_transfer => true))
     end
 
     def test_disk_import_refuses_an_apostrophe_before_converting

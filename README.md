@@ -255,24 +255,33 @@ OneSwap still gathers VM properties from vCenter, runs the guest
 customization (context, VirtIO, QEMU Guest Agent) and creates the OpenNebula
 images and template.
 
-Prerequisites, all created in the Shift UI beforehand:
+Prerequisites:
 
-- A source site (vCenter + ONTAP) and a destination site.
-- One or more resource groups containing the VMs to convert.
-- A blueprint (DR plan) referencing those resource groups.
+- Two sites: a source site (the vCenter OneSwap gets as `--vcenter`, matched by
+  name or address, plus its ONTAP), and a destination site with
+  hypervisor KVM on the same ONTAP. OneSwap uses them if they exist, and
+  creates whichever is missing when given the ONTAP cluster management address
+  and credentials (`--shift-ontap`, `--shift-ontap-user`, `--shift-ontap-pass`);
+  the source site gets the `--vcenter` credentials. They can also be created in
+  the Shift UI.
 - The source NFS datastore mounted locally on the OneSwap host
   (`--shift-mount`); Shift writes `<vm-name>.qcow2` (plus
-  `<vm-name>_1.qcow2`, ... for additional disks) next to each VM folder.
-- `virt-v2v-in-place` installed on the conversion host.
+  `<vm-name>_1.qcow2`, ... for additional disks) at the root of its volume.
+- `virt-v2v-in-place` installed on the conversion host. **NOTE:** You may need
+  to add `/usr/libexec` to your path after installing this package.
 - vCenter credentials, same as any other conversion mode: the VM properties,
   NICs and tags the OpenNebula template is built from still come from vCenter,
   even though the disks do not.
 
 Power state is awkward, and the two Shift operations disagree about it:
 
-- The **compliance check** wants the VMs powered **on**. With them off it
-  reports them as failed resources (`{"powerState":"POWERED_OFF"}`), even
-  though the conversion then runs perfectly well.
+- The **compliance check** wants the VMs powered **on**, and reports
+  powered-off ones as failed. The conversion then runs perfectly well, so
+  OneSwap only prints that check as a warning. Any other failed check stops
+  the run, naming the check and the VMs; `--shift-skip-compliance` skips the
+  check altogether. Shift runs the check in the background, so OneSwap gives
+  a new blueprint 20 seconds to settle first, then waits up to 5 minutes for
+  the result.
 - The **convert** execution wants them powered **off**, and rejects the
   trigger otherwise (`ERSCSTEX022`, naming the offenders, and checking every
   VM in the blueprint rather than just the one being imported). This is the
@@ -284,13 +293,10 @@ Converting a running VM uses a point-in-time snapshot, so the resulting disks
 are crash-consistent rather than quiesced — fine for most guests, but not for
 a database you care about. Powering the VM down first is still the safer path.
 
-Two workable combinations:
+So powered-off VMs need nothing extra, and running ones need the override:
 
 ```
-# VMs powered off; the compliance check objects to that, so skip it
-oneswap convert $VOPTS $SOPTS --shift-skip-compliance
-
-# VMs left running; compliance passes, convert needs the override
+# Any mix of running and powered-off VMs; the running ones are converted from a snapshot
 oneswap convert $VOPTS $SOPTS --shift-ignore-running-vms
 ```
 
@@ -299,16 +305,75 @@ qcow2 files from the mount, so power state and snapshots are irrelevant. That
 is why the powered-off/no-snapshot preconditions the other modes enforce are
 skipped in Shift mode — and Shift's own clone leaves a snapshot behind anyway.
 
-```
-SOPTS='--shift https://<shift-ip> --shift-user admin --shift-pass ...'
+For each batch, OneSwap creates a resource group and a blueprint holding
+exactly the requested VMs (named `oneswap-<date>-<time>-rg` and `-bp`), so
+that one execution converts them all in parallel. A single VM gets a blueprint
+of its own. How many VMs go in a batch is up to you; OneSwap sets no limit.
+By default OneSwap deletes nothing afterwards: the resource group, the
+blueprint and the converted disks stay until you remove them.
+With `--shift-cleanup`, once every VM of the run is imported, OneSwap clears
+the blueprint's executions, deletes the blueprint and its resource groups
+(unless they hold VMs the run didn't import), and deletes the converted disks
+still on the mount. A later run for the same VMs then creates a new blueprint,
+and Shift converts them again from their current disks. If OneSwap creates the
+resource group but Shift then refuses the blueprint, the resource group is
+deleted again, so the same command can simply be re-run.
 
+The VMs of a batch must all be on one NFS datastore, since `--shift-mount`
+covers one. Shift writes to the root of the ONTAP volume behind it; OneSwap
+takes the volume name from the end of its NFS path, or from `--shift-volume`
+when the volume is mounted elsewhere than its default junction path. A VM can
+be in one resource group only, so converting it again means deleting the
+group holding it first, which `--shift-cleanup` does after each import.
+
+```
+# Unless you define these in the config file
+SOPTS='--shift https://<shift-ip> --shift-user admin --shift-pass ... --shift-mount /mnt/shift'
+
+# Which VMs Shift can convert (every disk on an NFS datastore), their
+# datastore, and the resource group already holding any of them
+oneswap list vms $SOPTS --vcenter <vcenter>
+
+# Check everything first and see what would happen, without changing anything
+oneswap convert $VOPTS $SOPTS --vms vm-web-01,vm-db-01 --dry-run
+
+# Create a blueprint for these VMs, convert them in one execution, and import them
+oneswap convert $VOPTS $SOPTS --vms vm-web-01,vm-db-01
+oneswap convert $VOPTS $SOPTS --vm-list wave1.txt
+```
+
+With `--dry-run`, OneSwap runs the checks a conversion would make and prints
+what it would do, without creating anything on Shift, converting or
+importing. It checks:
+
+- OpenNebula, and that the image datastores can take the disks
+- the VMs in vCenter
+- the Shift sites, or that they would be created
+- whether Shift has discovered the VMs, and that none is already in a resource
+  group
+- the datastore, ONTAP volume and export Shift writes to, and that
+  `--shift-mount` is that export
+- which VMs are running
+
+It then shows the resource group and blueprint it would create, and whether
+the disks would be moved into the image datastore or copied. Every problem is
+listed, not just the first, and the exit code is 1 if there is any.
+
+While Shift converts, OneSwap prints each step as it starts, one line per VM
+for the steps Shift runs in parallel, and every five minutes the step a long
+one is still on.
+
+A blueprint built in the Shift UI can still be run instead, with
+`--shift-blueprint`:
+
+```
 # Which blueprints exist, and how many VMs each covers
 oneswap list blueprints $SOPTS
 
-# Which VMs a blueprint would convert
+# Which VMs a blueprint named bp1 would convert
 oneswap list vms $SOPTS --shift-blueprint bp1
 
-SOPTS="$SOPTS --shift-blueprint bp1 --shift-mount /mnt/shift"
+SOPTS="$SOPTS --shift-blueprint bp1"
 
 # Convert and import every VM in the blueprint
 oneswap convert $VOPTS $SOPTS
@@ -325,45 +390,146 @@ oneswap convert vm-web-01 $VOPTS $SOPTS --shift-skip-conversion
 # Trigger the blueprint but skip the compliance check (already checked, or resuming)
 oneswap convert $VOPTS $SOPTS --shift-skip-compliance
 
-# Import without the OS morph, for guests virt-v2v refuses to convert
+# Import without the OS morph, for guests virt-v2v refuses to convert or is not needed
 oneswap convert alpine-vm $VOPTS $SOPTS --shift-skip-morph
 ```
 
 After the disks are converted, OneSwap runs `virt-v2v-in-place` on them to
-install virtio drivers and fix the initramfs and bootloader for KVM. virt-v2v
-only recognises guests it has support for, and rejects the rest with
-`virt-v2v is unable to convert this guest type` — Alpine among them. Guests
-like that usually boot on KVM unmodified because virtio is already built in,
-so `--shift-skip-morph` imports the converted disks as they are. OneSwap names
-the flag in the error when it hits that case.
+install virtio drivers and fix the initramfs and bootloader for KVM. If that
+fails, OneSwap prints a warning with the command that failed and its error,
+and imports the disks without the morph so that you can fix the guest by
+hand; `--shift-strict-morph` fails the VM instead. virt-v2v only recognises
+guests it has support for, and rejects the rest with `virt-v2v is unable to
+convert this guest type`. Alpine is an example. Guests like that usually boot
+on KVM unmodified because virtio is already built in, so `--shift-skip-morph`
+imports the converted disks as they are, without trying.
+
+### Shift scripts
+
+Two scripts for the Shift appliance itself are installed in
+`/usr/lib/one/oneswap/scripts`. Both read `:shift:`, `:shift_user:`,
+`:shift_pass:` and `:shift_verify_cert:` from `/etc/one/oneswap.yaml`, or from
+the file named in `CONFIG`.
+
+```
+# List every blueprint, resource group and site on the appliance; deletes nothing
+/usr/lib/one/oneswap/scripts/shift_reset.rb
+
+# Delete them all, after typing the appliance address to confirm
+/usr/lib/one/oneswap/scripts/shift_reset.rb --delete
+
+# Same, without asking (for scripted test runs)
+/usr/lib/one/oneswap/scripts/shift_reset.rb --delete --yes
+
+# Download the appliance's logs of the last 24 hours (or 6) as a zip
+/usr/lib/one/oneswap/scripts/shift_logs.rb
+/usr/lib/one/oneswap/scripts/shift_logs.rb 6
+
+# Use another config file
+CONFIG=/root/shift-lab.yaml /usr/lib/one/oneswap/scripts/shift_reset.rb
+```
+
+`shift_reset.rb` starts Shift over empty. It deletes every blueprint with its
+executions, every resource group and every site, including those made in the
+Shift UI or by other tools. Converted disks, OpenNebula images and the VMs in
+vCenter are left alone, and the next `oneswap convert` creates the sites again
+(given the `:shift_ontap*:` keys). It is a separate script on purpose, so that
+wiping the appliance is always a deliberate step; `--shift-cleanup` only
+deletes the blueprint its own run used.
+
+When Shift refuses or fails a request, its own logs usually say why, more
+precisely than its API error. `shift_logs.rb` saves them as a zip in the
+current directory; the conversion's own steps are in
+`recovery-combined-<date>.log`. The zip is also what NetApp support asks for.
+
+### Importing without a copy
+
+Shift's qcow2 files are as long as the disk is big: a 25 GiB disk holding
+8 GiB is a 25 GiB file with holes. OpenNebula imports a disk by reading the
+whole file, and over NFS the holes are read as zeros, so it reads all 25 GiB.
+
+When OneSwap runs on the OpenNebula front-end and the image datastore uses
+`DS_MAD=fs`, OneSwap puts the disks into their images itself instead: it
+creates an empty qcow2 image of each disk's size, then
+
+- moves the disk over it, when the datastore's directory is on the Shift
+  mount (below). A rename takes no time at any size, and the image is
+  persistent, since it is the only copy of the disk.
+- otherwise copies it in with `qemu-img convert`, which reads only the data
+  the disk holds (8 GiB of the 25 above) and writes a sparse copy.
+
+Neither goes through OpenNebula's copy, so the datastore's `SAFE_DIRS` need
+not include the Shift mount. Over `http_transfer` or on another kind of
+datastore, OpenNebula imports the disks as usual, and `SAFE_DIRS` must include
+the mount; OneSwap checks that before converting.
+
+A rename only works within one mount (and ONTAP refuses it across qtrees), so
+the datastore directory has to be a plain directory on the Shift mount, linked
+into place, not a second mount:
+
+```
+mount -o lookupcache=positive <ontap-lif>:/<volume> /mnt/shift   # the one mount, volume root
+mkdir -p /mnt/shift/one/100                        # plain directory, not a qtree
+ln -s /mnt/shift/one/100 /var/lib/one/datastores/100
+```
+
+`lookupcache=positive` stops the NFS client from remembering that a file
+didn't exist, so the disks Shift writes show up on the mount as soon as they
+are there. Without it they can take up to a minute to appear. OneSwap waits up
+to 5 minutes for them after a conversion either way.
+
+The image datastore must use `DS_MAD=fs`. Only the front-end needs the mount;
+the KVM hosts get the images through the datastore's transfer driver, as
+usual. OneSwap checks all of this before each VM, by renaming a probe file,
+and copies otherwise, printing why. If an import fails after a disk was
+moved, the disk is moved back before the images are deleted.
 
 Notes:
 
 - A blueprint execution converts **every** VM in its resource group(s), in
-  parallel, regardless of which VMs are then imported. Keep blueprints
-  aligned with what you intend to import — `oneswap list blueprints` and
-  `oneswap list vms --shift-blueprint <name>` show what you are committing to
-  before you run anything.
-- `oneswap list vms` reads from Shift whenever `--shift` (or `:shift:` in the
-  config file) is set, and from vCenter otherwise. `list datacenters` and
-  `list clusters` are vCenter concepts and always use vCenter.
+  parallel, regardless of which VMs are then imported. With a blueprint from
+  the Shift UI, keep it aligned with what you intend to import — `oneswap list
+  blueprints` and `oneswap list vms --shift-blueprint <name>` show what you
+  are committing to before you run anything.
+- With `--shift` (or `:shift:` in the config file), `oneswap list vms` still
+  lists the VMs from vCenter, only those with every disk on NFS, and adds the
+  Shift resource group each one is in. With `--shift-blueprint` it lists that
+  blueprint's VMs instead. Before the vCenter has a Shift source site, it says
+  so and leaves out the resource group column.
+- If vCenter has VMs Shift hasn't discovered yet (created since the source
+  site was last discovered), listing or converting them makes OneSwap
+  rediscover the source site once.
+- Shift appliances ship self-signed certificates, so OneSwap accepts them by
+  default. `--shift-verify-cert` verifies the appliance's certificate against
+  the system trust store instead (add a private CA with `update-ca-trust` or
+  `update-ca-certificates`, or point `SSL_CERT_FILE` at a bundle), and makes
+  the sites OneSwap creates have Shift verify vCenter's and ONTAP's
+  certificates too, against Shift's own trust store.
 - One execution serves every later `oneswap convert` against that blueprint.
   OneSwap checks the blueprint state first and, if it has already converted,
-  reuses the disks on the mount instead of executing again -- Shift rejects a
-  second execution until the previous one is cleared. If an execution is
+  reuses the disks on the mount instead of executing again. Shift rejects a
+  second execution of a blueprint whose VMs it already converted
+  (`ERSCSTEX009`, `ERSCSTEX019`), but a new blueprint for the same VMs
+  converts them again. If an execution is
   still running, OneSwap attaches to it and waits instead of starting another.
-  To genuinely convert again, clear the blueprint execution in the Shift UI
-  (or with the `removeBpJobs.ps1` script NetApp ships) and re-run.
   `--shift-skip-conversion` is only needed to skip talking to Shift entirely.
 - The OS morph (`virt-v2v-in-place`) and context injection modify the qcow2
-  files on the datastore in place -- there is no local copy, so terabyte
-  disks work on workers with small local storage. To regenerate a disk,
-  re-run the blueprint in the Shift UI; re-importing an already imported VM
-  without regenerating it is unsupported (the guest would be morphed twice).
+  files on the datastore in place, there is no local copy. To regenerate a disk,
+  convert the VM again with a new blueprint, after deleting the one holding it
+  (`--shift-cleanup` does that after each import); re-importing an already
+  imported VM without regenerating it is unsupported (the guest would be
+  morphed twice). Disks moved into their images are no longer on the mount to
+  re-import.
 - The wait for the blueprint execution runs until it finishes; interrupt
   with Ctrl+C or bound it with `:shift_wait_timeout:` in `oneswap.yaml`.
+- Every `--shift` option has a key in `oneswap.yaml` (`--shift-cleanup` is
+  `:shift_cleanup:`, and so on), so a site's settings can live there and the
+  commands only name the VMs.
+- OneSwap logs in to Shift once per run, reuses that session for every call,
+  and logs out when it exits. If Shift ends the session during a long wait, it
+  logs in again and carries on.
 - `--shift` cannot be combined with `--delta`, `--hybrid`, `--custom`,
-  `--fallback`, `--vddk`, `--esxi`, `--clone` or `--dry-run`.
+  `--fallback`, `--vddk`, `--esxi` or `--clone`.
 
 ## vCenter Permissions Requirements
 
@@ -474,6 +640,9 @@ Includes all permissions from OneSwap-Standard, plus:
 ## Contributing
 
 * [Development and issue tracking](https://github.com/OpenNebula/one/issues?q=sort%3Aupdated-desc%20is%3Aissue%20is%3Aopen%20label%3A%22Category%3A%20OneSwap%22).
+* `oneswap.1` is generated from `oneswap --help`. After changing the options
+  or help text, regenerate it with `make man`, on a host where OneSwap is
+  installed and with ronn 0.7.3 (`gem install ronn -v 0.7.3`).
 
 ## Contact Information
 
