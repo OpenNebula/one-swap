@@ -36,6 +36,7 @@
 #:shift_skip_morph: false                 # Import the converted disks without virt-v2v-in-place (guest must already boot on KVM)
 #:shift_strict_morph: false               # Fail a VM whose OS morph fails, instead of importing it unmorphed with a warning
 #:shift_ignore_running_vms: false         # Convert even if blueprint VMs are powered on (crash-consistent snapshot)
+#:shift_cleanup: false                    # After a successful import, delete the blueprint, its resource groups and the leftover qcow2 files
 #:shift_wait_timeout: 0                   # Max seconds to wait for the blueprint execution (0 waits until Ctrl+C)
 
 # Transfer Options

@@ -32,13 +32,12 @@ require 'uri'
 #   3700  setup      -- sites, resource groups, blueprints, compliance
 #   3704  recovery   -- executions and job steps
 #
-# The source site (vCenter plus its ONTAP) and the KVM target site are found,
-# or created once given the ONTAP credentials (#ensure_conversion_sites). Per
-# batch, OneSwap either runs a blueprint the operator built in the Shift UI, or
-# creates a resource group and blueprint for exactly the VMs it was asked to
-# convert (#create_conversion_blueprint). It never deletes
-# anything: converted disks and Shift's record of them stay until someone
-# removes them in the Shift UI.
+# OneSwap looks up the source site (vCenter + ONTAP) and the KVM target site,
+# and creates them if they're missing and we have ONTAP credentials
+# (#ensure_conversion_sites). For each batch it either runs a blueprint made in
+# the Shift UI, or creates a resource group and blueprint for just the VMs
+# being converted (#create_conversion_blueprint). Nothing gets deleted, the
+# converted disks and Shift's objects stay until someone removes them in the UI.
 #
 #   shift = NetAppShift::Helper.new(
 #       :server   => 'https://10.0.0.5',
@@ -73,12 +72,15 @@ module NetAppShift
 
     end
 
-    # Shift refuses to execute a blueprint that already converted
-    # successfully. For OneSwap that is a no-op rather than a failure: the
-    # disks it wants are already on the datastore. Clearing the previous
-    # execution is a Shift UI action (NetApp ship removeBpJobs.ps1 for it);
-    # OneSwap does not clear executions.
+    # Shift won't execute a blueprint that already converted successfully, or
+    # whose VMs were all converted before. We treat that as fine since the
+    # disks are already on the datastore. Clearing old executions is done in
+    # the Shift UI (or with NetApp's removeBpJobs.ps1), OneSwap doesn't do it.
     class AlreadyExecuted < OperationError; end
+
+    # There's no source site for the vCenter, or no KVM target site for it.
+    # OneSwap can create both if it has the ONTAP credentials.
+    class MissingSite < OperationError; end
 
     # Shift refuses to convert while any VM in the blueprint is running,
     # unless the caller opts in to a point-in-time snapshot of the live VM.
@@ -96,9 +98,10 @@ module NetAppShift
 
     class Helper
 
-        SESSION_PORT  = 3698
-        SETUP_PORT    = 3700
-        RECOVERY_PORT = 3704
+        MONITORING_PORT = 3697
+        SESSION_PORT    = 3698
+        SETUP_PORT      = 3700
+        RECOVERY_PORT   = 3704
 
         # The only execution type OneSwap uses. Shift also offers "migrate",
         # which builds a VM on the destination hypervisor -- not possible here,
@@ -106,10 +109,16 @@ module NetAppShift
         # hypervisor Shift can drive.
         CONVERSION = 'convert'.freeze
 
-        # Terminal states, shared by job steps and executions. Everything else
-        # means still pending or running.
+        # States of job steps and executions. A step goes 1, 2, 3 (running on
+        # a worker), then 4 or 5, as seen in its statusLog.
+        STATE_RUNNING = 3
         STATE_SUCCESS = 4
         STATE_FAILED  = 5
+
+        # How long to wait for converted disks to appear on the mount after
+        # a conversion, and how often to look (#converted_disks).
+        DISK_WAIT          = 300
+        DISK_WAIT_INTERVAL = 5
 
         # API paths. Collected here because the appliance is inconsistent
         # about casing -- the status collection is "drplan", the per-plan
@@ -119,8 +128,8 @@ module NetAppShift
         PATH_BLUEPRINTS       = '/api/setup/drplan'.freeze
         PATH_RESOURCE_GROUPS  = '/api/setup/protectionGroup'.freeze
         PATH_BLUEPRINT_STATUS = '/api/recovery/drplan/status'.freeze
+        PATH_EXECUTIONS       = '/api/recovery/execution'.freeze
         PATH_VMS              = '/api/setup/vm'.freeze
-        # Documented in the spec; not yet exercised against an appliance.
         PATH_SOURCE_DISCOVERY = '/api/setup/source/discovery'.freeze
 
         def self.path_site(site_id)
@@ -143,59 +152,81 @@ module NetAppShift
             "#{PATH_SOURCE_DISCOVERY}/#{discovery_id}/steps"
         end
 
-        def self.path_compliance_request(blueprint_id)
-            "/api/setup/compliance/drplan/#{blueprint_id}/checkrequest?async=true"
+        def self.path_compliance_check(blueprint_id)
+            "/api/setup/compliance/bluePrint/#{blueprint_id}/checkrequest"
         end
 
-        # The task id goes in both the path and the query string; that is what
-        # the appliance expects, odd as it reads.
-        def self.path_compliance_status(task_id)
-            "/api/setup/compliance/drplan/#{task_id}/checkrequest?taskId=#{task_id}"
+        def self.path_compliance_status(blueprint_id)
+            "/api/setup/compliance/bluePrint/#{blueprint_id}/finalstatus"
         end
 
+        def self.path_compliance_results(blueprint_id)
+            "/api/setup/compliance/bluePrint/#{blueprint_id}/results"
+        end
+
+        # bluePrint, not the old drPlan path. Shift still answers on
+        # /drPlan/, but passes the id on as drPlanId, the partial workflow
+        # check then finds no VMs and fails with ERSCSTEX019 ("all vms are
+        # already successful"). Seen in Shift's recovery log, where the UI's
+        # working request comes in with bluePrintId.
         def self.path_execution(blueprint_id, mode)
-            "/api/recovery/drPlan/#{blueprint_id}/#{mode}/execution"
+            "/api/recovery/bluePrint/#{blueprint_id}/#{mode}/execution"
+        end
+
+        # Same query Shift's own code sends, seen in its recovery log.
+        def self.path_blueprint_executions(blueprint_id)
+            "#{PATH_EXECUTIONS}?filter=#{URI.encode_www_form_component(JSON.generate('drPlan._id' => blueprint_id))}"
         end
 
         def self.path_execution_steps(execution_id)
             "/api/recovery/execution/#{execution_id}/steps"
         end
 
+        # What NetApp's removeBpJobs.ps1 calls. excludeFlag=false leaves out
+        # prepare-VM jobs, and our blueprints don't have any.
+        def self.path_delete_executions(blueprint_id)
+            "/api/recovery/execution/deleteExecution?drPlanId=#{blueprint_id}&excludeFlag=false"
+        end
+
         # Returned when a blueprint has already been executed successfully.
         ERR_ALREADY_EXECUTED = 'ERSCSTEX009'.freeze
+
+        # Returned when every VM in the blueprint was already converted by an
+        # earlier execution of the same blueprint (Shift looks them up by its
+        # drPlan._id). Handled like ERR_ALREADY_EXECUTED since the disks are
+        # already there. A new blueprint for the same VMs converts them again.
+        ERR_ALREADY_CONVERTED = 'ERSCSTEX019'.freeze
 
         # Returned when a VM in the blueprint is still running. Overridable
         # with the ignorePoweredOnVms flag, which is what the Shift UI sends
         # when its "Continue" prompt is accepted.
         ERR_VMS_POWERED_ON = 'ERSCSTEX022'.freeze
 
-        # What the resource group and blueprint OneSwap creates carry. Taken
-        # from a conversion plan built in the Shift UI and read back from the
-        # appliance (Nov 2026), so they match what the UI itself stores.
+        # Settings for the resource groups and blueprints we create. Copied
+        # from a conversion plan made in the Shift UI and read back from the
+        # API, so they match what the UI stores.
         MIGRATION_MODE     = 'clone_based_conversion'.freeze
         SNAPSHOT_TYPE      = 'clone'.freeze
         TARGET_DISK_FORMAT = 'qcow'.freeze
-        # The UI's "Custom" qtree choice. With the volume name as the path it
-        # means the volume root, which is where Shift writes <vm>.qcow2.
+        # "Custom" in the UI's qtree picker. With the volume name as the path
+        # it means the volume root, which is where Shift writes <vm>.qcow2.
         QTREE_CUSTOM       = 'custom'.freeze
-        # The boot order the UI stores by default. A conversion boots nothing,
-        # so the value does not matter beyond being accepted.
+        # The UI's default boot order. Nothing gets booted for a conversion,
+        # it just has to be a value Shift accepts.
         BOOT_ORDER         = 3
 
         DEFAULTS = {
             # Per-request socket timeouts.
             :http_timeout             => 30,
-            # Requesting and polling a compliance check are both slow calls.
+            # The compliance check answers once all its checks have run.
             :compliance_timeout       => 300,
             # A freshly created blueprint needs a moment before it will pass a
             # compliance check.
             :compliance_settle        => 20,
-            :compliance_poll_interval => 5,
-            :compliance_poll_limit    => 24,
             # How often to re-check a running execution.
-            :status_poll_interval     => 30,
-            # Re-reading the source vCenter, when a requested VM is not known
-            # to Shift yet.
+            :status_poll_interval     => 3,
+            # Rediscovering the source vCenter when Shift doesn't know a
+            # requested VM yet.
             :discovery_timeout        => 1800,
             :discovery_poll_interval  => 10
         }.freeze
@@ -209,9 +240,12 @@ module NetAppShift
         # @option options :password [String]
         # @option options :logger   [Logger]
         # @option options :timeouts [Hash] overrides for DEFAULTS
+        # @option options :notify   [#call] gets the messages the user should
+        #   see (sites created, rediscovery, progress). Logged at INFO if not
+        #   given.
         # @option options :verify_tls [Boolean] verify the appliance's
-        #   certificate, and have the sites OneSwap creates verify vCenter's
-        #   and ONTAP's; by default self-signed certificates are accepted
+        #   certificate, and make the sites we create verify vCenter's and
+        #   ONTAP's. Self-signed certificates are accepted by default.
         def initialize(options = {})
             @server   = normalize_server(options[:server])
             @username = options[:username].to_s
@@ -224,6 +258,7 @@ module NetAppShift
             @logger   = options[:logger] || self.class.stdout_logger
             @timeouts = DEFAULTS.merge(options[:timeouts] || {})
             @verify_tls = options[:verify_tls] ? true : false
+            @notify     = options[:notify]
         end
 
         def self.stdout_logger
@@ -315,35 +350,49 @@ module NetAppShift
         # Building a blueprint                                                #
         # ------------------------------------------------------------------ #
 
-        # The source site of the vCenter OneSwap reads VMs from, and the KVM
-        # target site on the same ONTAP. Read only: see #ensure_conversion_sites
-        # to create them.
+        # Finds the source site for our vCenter and the KVM target site on the
+        # same ONTAP. Doesn't create anything, see #ensure_conversion_sites
+        # for that.
         #
-        # @param vcenter [String] the vCenter host, as given to --vcenter; it
-        #   matches the endpoint the source site was registered with by name
-        #   or by address
+        # @param vcenter [String] the --vcenter host. Matched against the
+        #   source site's endpoint by name or IP.
         # @return [Hash] :source_site, :source_virt_env, :source_name,
         #   :target_site, :target_virt_env, :target_name
         def conversion_sites(vcenter)
             api_session do |sid|
                 sites = load_sites(sid)
                 source, source_env = find_source_site(sites, vcenter)
-                raise OperationError, missing_source_message(sites, vcenter) unless source
+                raise MissingSite, missing_source_message(sites, vcenter) unless source
 
                 target = find_target_site(sites, source)
-                raise OperationError, missing_target_message(sites, source) unless target
+                raise MissingSite, missing_target_message(sites, source) unless target
 
                 site_ids(source, source_env, target)
             end
         end
 
-        # #conversion_sites, creating whichever site is missing. Sites that
-        # exist are used as they are, so this is safe to run every time.
+        # Just the source site, which is all we need to list its VMs.
         #
-        # @param vcenter [Hash] :endpoint, :user, :password -- the vCenter
-        #   OneSwap already reads VMs from
+        # @return [Hash] same as #conversion_sites, but the :target_* keys are
+        #   nil if there's no KVM target site yet
+        # @raise [MissingSite] when there is no source site
+        def source_site(vcenter)
+            api_session do |sid|
+                sites = load_sites(sid)
+                source, source_env = find_source_site(sites, vcenter)
+                raise MissingSite, missing_source_message(sites, vcenter) unless source
+
+                site_ids(source, source_env, find_target_site(sites, source))
+            end
+        end
+
+        # Like #conversion_sites, but creates any site that's missing. Existing
+        # sites are left alone, so it's safe to call on every run.
+        #
+        # @param vcenter [Hash] :endpoint, :user, :password of the vCenter we
+        #   read VMs from
         # @param ontap [Hash, nil] :endpoint, :user, :password of the ONTAP
-        #   behind the datastores; without it, a missing site is an error
+        #   behind the datastores. Without it a missing site is an error.
         # @return [Hash] as #conversion_sites
         def ensure_conversion_sites(vcenter, ontap = nil)
             api_session do |sid|
@@ -352,10 +401,11 @@ module NetAppShift
 
                 unless source
                     unless ontap
-                        raise OperationError,
+                        raise MissingSite,
                               "#{missing_source_message(sites, vcenter[:endpoint])} #{CREATE_SITES_HINT}"
                     end
 
+                    say("No Shift source site has vCenter #{vcenter[:endpoint]}; creating one...")
                     create_site(sid, source_site_payload(vcenter, ontap))
                     sites = load_sites(sid)
                     source, source_env = find_source_site(sites, vcenter[:endpoint])
@@ -366,11 +416,11 @@ module NetAppShift
 
                 unless target
                     unless ontap
-                        raise OperationError, "#{missing_target_message(sites, source)} #{CREATE_SITES_HINT}"
+                        raise MissingSite, "#{missing_target_message(sites, source)} #{CREATE_SITES_HINT}"
                     end
 
-                    # Created on another ONTAP, it would never match, and be
-                    # created again on every run.
+                    # Shift links the source's ONTAP to the target later on,
+                    # so a different ONTAP here means the options are wrong.
                     unless storage_endpoints(source).any? {|e| same_host?(e, ontap[:endpoint]) }
                         raise OperationError,
                               "--shift-ontap #{ontap[:endpoint]} is not the ONTAP of source site " \
@@ -378,8 +428,10 @@ module NetAppShift
                               'pass that one to create its KVM target site.'
                     end
 
+                    say("No Shift KVM target site for source site '#{source['name']}'; creating one...")
                     create_site(sid, target_site_payload(ontap))
-                    target = find_target_site(load_sites(sid), source)
+                    sites  = load_sites(sid)
+                    target = find_target_site(sites, source)
                     raise OperationError, missing_target_message(sites, source) unless target
                 end
 
@@ -387,9 +439,9 @@ module NetAppShift
             end
         end
 
-        # VMs Shift has discovered at the source site. Each carries
-        # 'protected' (already in a resource group) and
-        # providerParams.vmDisks[] with each disk's datastoreName.
+        # VMs Shift has discovered at the source site. Each one has
+        # 'protected' (true if it's already in a resource group) and
+        # providerParams.vmDisks[] with the datastoreName of each disk.
         #
         # @param sites [Hash] from #conversion_sites
         # @return [Array<Hash>]
@@ -400,27 +452,32 @@ module NetAppShift
             end
         end
 
-        # The source VMs, for choosing which to convert.
+        # The resource group each source VM is in, for the listing. The VM
+        # list itself comes from vCenter, so if vCenter has VMs Shift hasn't
+        # discovered yet, rediscover first.
         #
-        # @return [Array<Hash>] :name, :state, :disks, :resource_group
-        def source_vm_summaries(sites)
+        # @param names [Array<String>] the VMs vCenter lists
+        # @return [Hash] { VM name => resource group name, or nil if none }.
+        #   VMs Shift still doesn't know about are left out.
+        def resource_groups(sites, names, rediscover: true)
+            vms     = source_vms(sites)
+            missing = names - vms.map {|vm| vm['name'] }
+
+            if rediscover && !missing.empty?
+                say("Shift has not discovered #{missing.join(', ')} yet; rediscovering source site " \
+                    "'#{sites[:source_name]}'...")
+                rediscover_source(sites)
+                vms = source_vms(sites)
+            end
+
             api_session do |sid|
                 groups = resource_groups_by_vm(sid)
-
-                source_vms(sites).map do |vm|
-                    { :name           => vm['name'],
-                      :state          => vm['powerState'],
-                      :disks          => Array(vm.dig('providerParams', 'vmDisks')).length,
-                      :resource_group => groups[vm['_id']] }
-                end
+                vms.to_h {|vm| [vm['name'], groups[vm['_id']]] }
             end
         end
 
-        # Re-read the source vCenter, so that VMs created since Shift last
-        # looked show up. Blocks until the discovery finishes.
-        #
-        # TODO(lab): path and response from the spec only; confirm the POST
-        # answers {"_id"} and the steps use the usual 4/5 states.
+        # Rediscover the source vCenter so VMs created since Shift last looked
+        # show up. Waits for the discovery to finish (about 10s in the lab).
         #
         # @return [String] the discovery id
         def rediscover_source(sites, timeout: nil)
@@ -435,7 +492,7 @@ module NetAppShift
 
                 raise OperationError, 'Shift accepted the discovery but returned no id' if id.nil?
 
-                @logger.info("NetApp Shift: discovering source site '#{sites[:source_name]}' (#{id})")
+                @logger.debug("NetApp Shift: discovery #{id}")
                 deadline = Time.now + timeout
 
                 loop do
@@ -463,25 +520,57 @@ module NetAppShift
             end
         end
 
-        # Create a resource group and a blueprint that convert exactly these
-        # VMs, so one execution converts them all in parallel. Nothing is
-        # deleted afterwards.
+        # What #create_conversion_blueprint would find, for --dry-run. Changes
+        # nothing on Shift, and doesn't rediscover.
         #
-        # Shift writes the converted disks to the root of the ONTAP volume
-        # behind the VMs' datastore. One OneSwap run imports from one mount,
-        # so the VMs must all sit on one datastore.
+        # @return [Hash] :undiscovered (names Shift doesn't know yet),
+        #   :running (names powered on), :held (why some are refused, or nil),
+        #   :datastore, :volume, :export, or :storage_error instead of those
+        def conversion_plan(sites, vm_names, volume: nil)
+            api_session do |sid|
+                vms  = source_vms(sites).select {|vm| vm_names.include?(vm['name']) }
+                plan = { :undiscovered => vm_names - vms.map {|vm| vm['name'] },
+                         :running      => vms.select {|vm| vm['powerState'] == 'POWERED_ON' }.map {|vm| vm['name'] } }
+
+                begin
+                    ensure_unprotected!(sid, vms)
+                rescue OperationError => e
+                    plan[:held] = e.message
+                end
+
+                unless vms.empty?
+                    begin
+                        mapping, export = qtree_mapping(sid, sites, vms, volume)
+                        plan.merge!(:datastore => mapping.first['datastoreName'],
+                                    :volume    => mapping.first['volumeName'],
+                                    :export    => export)
+                    rescue OperationError => e
+                        plan[:storage_error] = e.message
+                    end
+                end
+
+                plan
+            end
+        end
+
+        # Create a resource group and blueprint with just these VMs, so one
+        # execution converts them all in parallel. Nothing is cleaned up
+        # afterwards.
         #
-        # @param name [String] base name: "<name>-rg" and "<name>-bp" are created
+        # Shift writes the disks to the root of the ONTAP volume behind the
+        # VMs' datastore, and we only import from one mount, so all the VMs
+        # need to be on the same datastore.
+        #
+        # @param name [String] base name, creates "<name>-rg" and "<name>-bp"
         # @param sites [Hash] from #conversion_sites
         # @param vm_names [Array<String>]
-        # @param volume [String, nil] ONTAP volume of that datastore. By
-        #   default the last component of its NFS path, which is the volume
-        #   name when it is mounted at its default junction path.
+        # @param volume [String, nil] ONTAP volume of the datastore. Defaults
+        #   to the last part of its NFS path, which is the volume name if it's
+        #   mounted at the default junction path.
         # @return [Hash] :blueprint_id, :blueprint_name, :resource_group_id,
         #   :resource_group_name, :datastore, :export
         def create_conversion_blueprint(name, sites, vm_names, volume: nil)
-            # Resolved first and on their own sessions: a rediscovery can run
-            # for a while.
+            # Done in a separate session since a rediscovery can take a while.
             vms = resolve_source_vms(sites, vm_names)
 
             api_session do |sid|
@@ -496,10 +585,20 @@ module NetAppShift
                 begin
                     bp_id = create_blueprint(sid, bp_name, sites, rg_id, vms)
                 rescue Error => e
-                    # The group now holds the VMs, and a VM can only be in one.
+                    # The group already holds the VMs, and a VM can only be in
+                    # one, so a retry would be refused. Nothing uses it yet.
+                    begin
+                        api_delete(sid, SETUP_PORT, "#{PATH_RESOURCE_GROUPS}/#{rg_id}")
+                    rescue Error => cleanup
+                        raise OperationError,
+                              "#{e.message}\nResource group '#{rg_name}' was created and holds " \
+                              "#{vm_names.join(', ')}, and deleting it failed too (#{cleanup.message}). " \
+                              'scripts/shift_reset.rb can remove it.'
+                    end
+
                     raise OperationError,
-                          "#{e.message}\nResource group '#{rg_name}' was created and holds " \
-                          "#{vm_names.join(', ')}; delete it in the Shift UI before retrying."
+                          "#{e.message}\nResource group '#{rg_name}' was deleted again, so the " \
+                          'same command can be retried.'
                 end
 
                 { :blueprint_id        => bp_id,
@@ -509,6 +608,81 @@ module NetAppShift
                   :datastore           => mapping.first['datastoreName'],
                   :export              => export }
             end
+        end
+
+        # Delete a blueprint and its resource groups, for --shift-cleanup. The
+        # executions get cleared first like removeBpJobs.ps1 does, so none are
+        # left behind without a blueprint. All three calls work against the
+        # appliance.
+        def delete_blueprint(blueprint_name)
+            api_session do |sid|
+                bp = find_blueprint(sid, blueprint_name)
+
+                api_delete(sid, RECOVERY_PORT, self.class.path_delete_executions(bp['_id']))
+                api_delete(sid, SETUP_PORT, "#{PATH_BLUEPRINTS}/#{bp['_id']}")
+                say("Deleted Shift blueprint '#{bp['name']}' and its executions.")
+
+                Array(bp['protectionGroups']).each do |rg|
+                    api_delete(sid, SETUP_PORT, "#{PATH_RESOURCE_GROUPS}/#{rg['_id']}")
+                    say("Deleted Shift resource group '#{rg['name'] || rg['_id']}'.")
+                end
+            end
+
+            nil
+        end
+
+        # Everything on the appliance, for scripts/shift_reset.rb.
+        #
+        # @return [Hash] :sites, :resource_groups, :blueprints, :executions
+        def inventory
+            api_session do |sid|
+                { :sites           => api_list(sid, SETUP_PORT, PATH_SITES),
+                  :resource_groups => api_list(sid, SETUP_PORT, PATH_RESOURCE_GROUPS),
+                  :blueprints      => api_list(sid, SETUP_PORT, PATH_BLUEPRINTS),
+                  :executions      => api_list(sid, RECOVERY_PORT, PATH_EXECUTIONS) }
+            end
+        end
+
+        # Shift's own log bundle (a zip of all its service logs) for the last
+        # hours, for scripts/shift_logs.rb. Shift adds the time window to the
+        # key it's given, and answers with the key and download path to use.
+        #
+        # @return [Array] the zip file name and its content
+        def log_bundle(hours)
+            api_session do |sid|
+                job = api_post(sid, MONITORING_PORT, '/api/monitoring/logs/zip',
+                               :body => { 'key'       => "oneswap-#{Time.now.strftime('%Y%m%d-%H%M%S')}",
+                                          'lastHours' => hours.to_i })
+                key = job['key']
+                raise OperationError, "Shift did not start the log zip: #{job.inspect}" unless key
+
+                status = nil
+                60.times do
+                    status = api_get(sid, MONITORING_PORT, "/api/monitoring/logs/zip/#{key}/status")
+                    break unless status['status'] == 'processing'
+
+                    sleep 5
+                end
+
+                unless status['status'] == 'completed'
+                    raise OperationError, "Shift could not make the log zip: #{status.inspect}"
+                end
+
+                download = job['downloadUrl'] || "/api/monitoring/logs/zip/#{key}/download"
+                ["#{key}.zip", api_download(sid, MONITORING_PORT, download)]
+            end
+        end
+
+        # Same call NetApp's Python client makes. Delete the resource groups
+        # using the site first.
+        def delete_site(site_id)
+            api_session {|sid| api_delete(sid, SETUP_PORT, self.class.path_site(site_id)) }
+            nil
+        end
+
+        def delete_resource_group(resource_group_id)
+            api_session {|sid| api_delete(sid, SETUP_PORT, "#{PATH_RESOURCE_GROUPS}/#{resource_group_id}") }
+            nil
         end
 
         # Whether a blueprint has already run, is running, or failed -- nil if
@@ -578,14 +752,15 @@ module NetAppShift
             end
         end
 
-        # Overall state of an execution, derived from its job steps. This is
-        # keyed by execution id rather than blueprint, so unlike
-        # #blueprint_execution_state it does not depend on the blueprint being
-        # listed anywhere.
-        #
-        # @return [Symbol] :complete, :failed, :running or :unknown
-        def execution_status(execution_id)
-            classify_steps(job_steps(execution_id))
+        # The status of an execution (STATE_SUCCESS, STATE_FAILED, or anything
+        # else while it runs), nil if Shift doesn't list it. Looked up the way
+        # Shift's own code does, by the blueprint's executions.
+        def execution_record_status(blueprint_id, execution_id)
+            api_session do |sid|
+                record = api_list(sid, RECOVERY_PORT, self.class.path_blueprint_executions(blueprint_id))
+                         .find {|e| e['_id'] == execution_id }
+                record && record['status']&.to_i
+            end
         end
 
         # Paths of the converted disks for a VM on the locally mounted source
@@ -597,9 +772,13 @@ module NetAppShift
         # folder. Disk order is assumed to follow the source device order.
         #
         # @param count [Integer] number of disks the VM has
+        # @param wait [Numeric] seconds to wait for them to show up. Right
+        #   after Shift reports a conversion done they can be missing for a
+        #   bit (lab: seen 3s after "done", absent at first), as the NFS client
+        #   caches the directory and "not found" answers for up to a minute.
         # @return [Array<String>] existing paths, first disk first
         # @raise [Error] naming every expected file that is missing
-        def converted_disks(vm_name, mount, count)
+        def converted_disks(vm_name, mount, count, wait: 0)
             if count.to_i < 1
                 raise ArgumentError, 'converted_disks requires a positive disk count'
             end
@@ -609,7 +788,19 @@ module NetAppShift
                 expected << File.join(mount.to_s, "#{vm_name}_#{i}.qcow2")
             end
 
-            missing = expected.reject {|path| File.file?(path) }
+            deadline = Time.now + wait.to_f
+            missing  = nil
+            loop do
+                # Listing the directory makes the NFS client look again.
+                Dir.children(mount.to_s) if Dir.exist?(mount.to_s)
+                missing = expected.reject {|path| File.file?(path) }
+                break if missing.empty? || Time.now >= deadline
+
+                say("Waiting for #{missing.map {|p| File.basename(p) }.join(', ')} to show up on #{mount}...") \
+                    unless @waiting_for == vm_name
+                @waiting_for = vm_name
+                sleep DISK_WAIT_INTERVAL
+            end
 
             unless missing.empty?
                 raise Error,
@@ -624,42 +815,97 @@ module NetAppShift
         # Actions                                                             #
         # ------------------------------------------------------------------ #
 
-        # Request a compliance check for a blueprint and poll until it
-        # succeeds.
+        # Run Shift's compliance check of a blueprint and fail on any check
+        # that didn't pass, naming it.
         #
-        # @return [Hash] :task_id and the appliance's :result payload
-        # @raise [OperationError] if it fails or never settles
+        # Shift only queues the check here and answers {"status":"pending"}.
+        # Its finalstatus then gets a new timestamp and lastComplianceStatus
+        # ("pass", or "partially passed" with a powered-off VM) once done, and
+        # results lists every check (lab).
+        #
+        # @return [Array] the checks that didn't pass but don't block
+        #   (POWER_CHECK), as messages
+        # @raise [OperationError] naming each failed check
         def run_compliance_check(blueprint_name, settle: nil)
             settle = settle.nil? ? @timeouts[:compliance_settle].to_i : settle.to_i
 
             # A blueprint needs a moment to settle before it will pass a check.
-            # Matches NetApp's own client; done before opening a session so one
-            # is not held idle.
+            # Matches NetApp's own client.
             if settle > 0
-                @logger.info("NetApp Shift: letting blueprint '#{blueprint_name}' " \
-                             "settle for #{settle}s before the compliance check")
+                say("Letting the blueprint settle for #{settle}s before the compliance check...")
                 sleep settle
             end
 
             api_session do |sid|
-                id = find_blueprint(sid, blueprint_name)['_id']
+                id     = find_blueprint(sid, blueprint_name)['_id']
+                before = compliance_status(sid, id)&.dig('timestamp')
 
-                started = api_post(sid, SETUP_PORT,
-                                   self.class.path_compliance_request(id),
-                                   :timeout => @timeouts[:compliance_timeout])
+                # The documented call. The old /compliance/drplan/ one ran the
+                # checks but stored nothing for the blueprint: its finalstatus
+                # answered ESFCOMPRES002 and its results [] (lab).
+                api_post(sid, SETUP_PORT, self.class.path_compliance_check(id),
+                         :timeout => @timeouts[:compliance_timeout])
 
-                task_id = started['taskId']
+                status  = wait_for_compliance(sid, id, before, blueprint_name)
+                results = api_get(sid, SETUP_PORT, self.class.path_compliance_results(id))
+                @logger.debug("NetApp Shift: compliance #{status} -> #{JSON.generate(results)}")
 
-                if task_id.nil?
+                failed   = failed_compliance_checks(results)
+                blocking = failed.reject {|f| f[:check] == POWER_CHECK }
+
+                unless blocking.empty?
                     raise OperationError,
-                          "Compliance check for '#{blueprint_name}' returned no task id"
+                          "Shift's compliance check of '#{blueprint_name}' failed:\n  " \
+                          "#{blocking.map {|f| f[:text] }.join("\n  ")}"
                 end
 
-                @logger.info("NetApp Shift: compliance check task #{task_id}")
+                if failed.empty? && status != 'pass'
+                    raise OperationError, "Shift's compliance check of '#{blueprint_name}' came back '#{status}'"
+                end
 
-                poll_compliance(sid, task_id, blueprint_name)
+                failed.map {|f| f[:text] }
             end
         end
+
+        # Fails for powered-off VMs, which Shift converts fine anyway (lab,
+        # mixed batch), so it only warns.
+        POWER_CHECK = 'check_source_vms_power_state'.freeze
+
+        # The blueprint's last compliance result, nil before its first check
+        # (Shift answers ESFCOMPRES002 then).
+        def compliance_status(session_id, blueprint_id)
+            api_get(session_id, SETUP_PORT, self.class.path_compliance_status(blueprint_id))
+        rescue OperationError
+            nil
+        end
+
+        # Waits for finalstatus to change from what it was before the request:
+        # comparing Shift's own timestamps, the two clocks don't matter.
+        #
+        # @return [String] lastComplianceStatus, e.g. "pass"
+        def wait_for_compliance(session_id, blueprint_id, before, blueprint_name)
+            deadline = Time.now + @timeouts[:compliance_timeout].to_f
+
+            loop do
+                current = compliance_status(session_id, blueprint_id)
+                status  = current && current['lastComplianceStatus'].to_s
+
+                if current && current['timestamp'] != before && !status.empty? &&
+                   !status.match?(/pend|progress|run/i)
+                    return status
+                end
+
+                if Time.now >= deadline
+                    raise OperationError,
+                          "Shift's compliance check of '#{blueprint_name}' did not finish within " \
+                          "#{@timeouts[:compliance_timeout]}s"
+                end
+
+                sleep @timeouts[:status_poll_interval].to_f
+            end
+        end
+
+        private :compliance_status, :wait_for_compliance
 
         # Execute a blueprint. With CONVERSION this converts the disks only;
         # no VM is built on the target hypervisor.
@@ -675,20 +921,18 @@ module NetAppShift
             api_session do |sid|
                 id = find_blueprint(sid, blueprint_name)['_id']
 
-                payload = {
-                    'serviceAccounts' => {
-                        'common' => { 'loginId' => nil, 'password' => nil },
-                        'vms'    => []
-                    }
-                }
+                path = self.class.path_execution(id, CONVERSION)
 
-                # Only added when asked for, so the default request stays
-                # byte-identical to the one already known to work.
-                payload['ignorePoweredOnVms'] = true if ignore_powered_on
+                # Same as the UI: {} first, and the flag only once Shift has
+                # warned about running VMs. Sent up front for a powered-off
+                # VM, the flag got ERSCSTEX019 (lab).
+                response = begin
+                    api_post(sid, RECOVERY_PORT, path, :body => {})
+                rescue PoweredOnVms
+                    raise unless ignore_powered_on
 
-                response = api_post(sid, RECOVERY_PORT,
-                                    self.class.path_execution(id, CONVERSION),
-                                    :body => payload)
+                    api_post(sid, RECOVERY_PORT, path, :body => { 'ignorePoweredOnVms' => true })
+                end
 
                 execution_id = response['_id'] || deep_find(response, '_id')
 
@@ -704,10 +948,9 @@ module NetAppShift
 
         # Block until an execution reaches a terminal state.
         #
-        # Completion is read from the execution's own job steps, so this works
-        # regardless of whether the blueprint shows up in the appliance's
-        # blueprint status list. A fresh session is opened per poll so a long
-        # conversion cannot outlive its session.
+        # Completion is the execution's own status, the steps are only for the
+        # progress messages. If the session expires during a long conversion,
+        # the next poll logs in again (#with_session).
         #
         # @param timeout [Integer, nil] overall ceiling in seconds; nil or 0
         #   waits indefinitely (the caller decides how to surface Ctrl+C)
@@ -717,13 +960,22 @@ module NetAppShift
             deadline = Time.now + timeout.to_f if timeout && timeout.to_f > 0
             t0       = Time.now
 
-            loop do
-                steps = job_steps(execution_id)
+            blueprint_id    = api_session {|sid| find_blueprint(sid, blueprint_name)['_id'] }
+            @reported_steps = []
+            @reminded_at    = 0
 
-                case classify_steps(steps)
-                when :complete
+            loop do
+                # The execution's own status, not its steps: Shift adds steps
+                # as the workflow goes, so all the steps listed so far can be
+                # done before the disks are even converted (lab: "finished"
+                # after 60s, the qcow2 showed up later).
+                status = execution_record_status(blueprint_id, execution_id)
+                steps  = job_steps(execution_id)
+
+                case status
+                when STATE_SUCCESS
                     return { :status => 'complete', :steps => steps }
-                when :failed
+                when STATE_FAILED
                     failed = steps.select {|s| s['status'] == STATE_FAILED }
                                   .map {|s| s['description'] }.compact
                     raise OperationError,
@@ -732,8 +984,7 @@ module NetAppShift
                 end
 
                 waited = (Time.now - t0).round
-                @logger.info("NetApp Shift: execution #{execution_id} still running " \
-                             "after #{waited}s")
+                report_progress(steps, waited)
 
                 if deadline && Time.now >= deadline
                     raise OperationError,
@@ -747,6 +998,34 @@ module NetAppShift
 
         private
 
+        # How often to remind that a long step is still going.
+        PROGRESS_REMINDER = 300
+
+        # Says when a step starts, and every PROGRESS_REMINDER seconds that it
+        # is still going. Only the innermost running steps, so a batch shows
+        # one line per VM ("Converting VMDK disk ... for VM - web01") instead
+        # of the "(in parallel)" step around them.
+        def report_progress(steps, waited)
+            running = steps.select {|s| s['status'] == STATE_RUNNING && Array(s['childStepIds']).empty? }
+                           .map {|s| s['description'] }.compact
+            @reported_steps ||= []
+            started = running - @reported_steps
+
+            if !started.empty?
+                started.each {|step| say("Shift: #{step} (#{format_seconds(waited)})") }
+                @reminded_at = waited
+            elsif !running.empty? && waited - @reminded_at.to_i >= PROGRESS_REMINDER
+                say("Shift: still #{running.join('; ')} (#{format_seconds(waited)})")
+                @reminded_at = waited
+            end
+
+            @reported_steps |= running
+        end
+
+        def format_seconds(seconds)
+            seconds < 60 ? "#{seconds}s" : "#{seconds / 60}m#{format('%02d', seconds % 60)}s"
+        end
+
         # Every step succeeded / any step failed / still working / no steps yet.
         def classify_steps(steps)
             return :unknown if steps.empty?
@@ -759,43 +1038,28 @@ module NetAppShift
             :running
         end
 
-        def poll_compliance(session_id, task_id, blueprint_name)
-            limit    = @timeouts[:compliance_poll_limit].to_i
-            interval = @timeouts[:compliance_poll_interval].to_f
-
-            limit.times do
-                response = api_post(session_id, SETUP_PORT,
-                                    self.class.path_compliance_status(task_id),
-                                    :timeout => @timeouts[:compliance_timeout])
-
-                status = response['status'].to_s
-
-                if status == 'succeeded'
-                    # The result carries the appliance's per-check findings.
-                    # Logged rather than discarded so a check that "passed"
-                    # but flagged something is still visible.
-                    @logger.debug("NetApp Shift: compliance result -> #{response['result'].inspect}")
-
-                    return { :task_id => task_id, :result => response['result'] }
+        # Each check that didn't pass, as :check (its name) and :text,
+        # "source: <check>: <message> (<VMs>)".
+        def failed_compliance_checks(results)
+            Array(results).flat_map do |entry|
+                { 'source' => 'sourceCheckResult', 'target' => 'targetCheckResult' }.flat_map do |side, key|
+                    Array(entry.is_a?(Hash) ? entry[key] : nil).reject {|check| check['status'] }.map do |check|
+                        resources = Array(check['failedResources']).map do |r|
+                            # An object, e.g. {"powerState":"POWERED_OFF"} (lab).
+                            details = r['additionalDetails']
+                            details = details.map {|k, v| "#{k} #{v}" }.join(', ') if details.is_a?(Hash)
+                            [r['resourceName'], details].reject {|x| x.to_s.empty? }.join(', ')
+                        end
+                        { :check => check['checkName'],
+                          :text  => "#{side}: #{check['checkName'] || check['checkDescription']}: " \
+                                    "#{check['message']}#{resources.empty? ? '' : " (#{resources.join(', ')})"}" }
+                    end
                 end
-
-                if ['failed', 'error'].include?(status)
-                    raise OperationError,
-                          "Compliance check for '#{blueprint_name}' #{status}: " \
-                          "#{response['result'].inspect}"
-                end
-
-                @logger.debug("NetApp Shift: compliance #{task_id} is #{status}")
-                sleep interval
             end
-
-            raise OperationError,
-                  "Compliance check for '#{blueprint_name}' did not finish within " \
-                  "#{(limit * interval).round}s"
         end
 
-        # By id or by name. Names are not unique on the appliance, so the
-        # blueprints OneSwap creates are referred to by id.
+        # Look up by id first, then by name. Shift doesn't enforce unique
+        # names, so we pass around the id for blueprints we create.
         def find_blueprint(session_id, blueprint_name)
             all       = api_list(session_id, SETUP_PORT, PATH_BLUEPRINTS)
             blueprint = all.find {|bp| bp['_id'] == blueprint_name } ||
@@ -814,7 +1078,8 @@ module NetAppShift
         CREATE_SITES_HINT = 'Create it in the Shift UI, or pass --shift-ontap, --shift-ontap-user ' \
                             'and --shift-ontap-pass to let OneSwap create it.'.freeze
 
-        # Every site, in detail: only the detail carries the environments.
+        # All sites with their details. The list endpoint leaves out the
+        # environments, so each site is fetched separately.
         def load_sites(session_id)
             api_list(session_id, SETUP_PORT, PATH_SITES).map do |site|
                 api_get(session_id, SETUP_PORT, self.class.path_site(site['_id']))
@@ -825,13 +1090,13 @@ module NetAppShift
             { :source_site     => source['_id'],
               :source_virt_env => source_env['_id'],
               :source_name     => source['name'],
-              :target_site     => target['_id'],
-              :target_virt_env => target['virtualizationEnvironments'].first['_id'],
-              :target_name     => target['name'] }
+              :target_site     => target && target['_id'],
+              :target_virt_env => target && target['virtualizationEnvironments'].first['_id'],
+              :target_name     => target && target['name'] }
         end
 
-        # The vmware source site with a vCenter at this endpoint, and that
-        # vCenter's environment in it; nil if there is none.
+        # Returns the vmware source site for this vCenter and its virt env,
+        # or nil if there isn't one.
         def find_source_site(sites, vcenter)
             matches = sites.filter_map do |site|
                 next unless site['hypervisor'] == 'vmware' && site_purpose(site) == 'source'
@@ -851,21 +1116,26 @@ module NetAppShift
             matches.first
         end
 
-        # The KVM target site using the same ONTAP as the source site; nil if
-        # there is none. Shift converts on the source volume, so the target
-        # has nothing else to offer: its KVM environment has no endpoint or
-        # credentials.
+        # Returns the KVM target site with the same ONTAP as the source, or
+        # failing that one with no ONTAP at all, or nil.
+        #
+        # A freshly created target site has no ONTAP. Shift links the source's
+        # ONTAP to it when the first resource group is created (checked in the
+        # lab). There's nothing else to match on, the KVM environment has no
+        # endpoint or credentials since Shift converts on the source volume.
         def find_target_site(sites, source)
-            ontap   = storage_endpoints(source)
-            matches = sites.select do |site|
+            ontap = storage_endpoints(source)
+            kvm   = sites.select do |site|
                 site['hypervisor'] == 'kvm' && site_purpose(site) == 'target' &&
-                    !Array(site['virtualizationEnvironments']).empty? &&
-                    storage_endpoints(site).any? {|e| ontap.any? {|o| same_host?(e, o) } }
+                    !Array(site['virtualizationEnvironments']).empty?
             end
+
+            matches = kvm.select {|site| storage_endpoints(site).any? {|e| ontap.any? {|o| same_host?(e, o) } } }
+            matches = kvm.select {|site| storage_endpoints(site).empty? } if matches.empty?
 
             if matches.length > 1
                 raise OperationError,
-                      "Several KVM target sites use the ONTAP of source site '#{source['name']}': " \
+                      "Several KVM target sites could take the VMs of source site '#{source['name']}': " \
                       "#{matches.map {|site| site['name'] }.join(', ')}. Remove the extra ones."
             end
 
@@ -879,17 +1149,16 @@ module NetAppShift
 
         def missing_target_message(sites, source)
             'No Shift target site with hypervisor KVM uses the ONTAP of source site ' \
-                "'#{source['name']}' (#{storage_endpoints(source).join(', ')}). " \
+                "'#{source['name']}' (#{storage_endpoints(source).join(', ')}), or has none yet. " \
                 "Target sites: #{describe_sites(sites, 'target')}."
         end
 
-        # As NetApp's client creates a source site. Shift checks the vCenter
-        # and ONTAP certificates only with :verify_tls; otherwise it accepts
-        # self-signed ones, as on the sites the Shift UI created.
+        # Same body NetApp's client uses to create a source site. Shift only
+        # checks the vCenter and ONTAP certificates with :verify_tls, otherwise
+        # self-signed is fine (that's also how the UI-created sites look).
         #
-        # TODO(lab): with verification on, which trust store Shift checks
-        # against (it runs on Node.js on Windows, which may not use the
-        # Windows store).
+        # Not sure which trust store Shift checks against when verification is
+        # on. It's Node.js on Windows, which may not use the Windows store.
         def source_site_payload(vcenter, ontap)
             { 'name'                       => "oneswap-vcenter-#{vcenter[:endpoint]}",
               'connectorId'                => connector_id,
@@ -909,25 +1178,30 @@ module NetAppShift
               'hypervisor'                 => 'vmware' }
         end
 
-        # NetApp's client only creates Hyper-V targets. This is its payload
-        # with the KVM environment the UI created: provider 4, version "7",
-        # and an empty endpoint.
-        #
-        # TODO(lab): not yet sent to an appliance.
+        # Copied from what the Shift UI sends for a KVM target site. The ONTAP
+        # entry is blank on purpose, same as the UI: Shift links the source's
+        # ONTAP itself when the first resource group is created. Sending the
+        # ONTAP details or the source's storage env _id didn't help, the site
+        # still came out with no ONTAP.
         def target_site_payload(ontap)
             { 'name'                       => "oneswap-kvm-#{ontap[:endpoint]}",
               'connectorId'                => connector_id,
               'sitePurpose'                => { '_id' => '2' },
               'location'                   => { '_id' => '1' },
+              'hypervisor'                 => 'kvm',
+              'storageType'                => 'ontap_nfs',
               'virtualizationEnvironments' => [{
                   'provider'    => { '_id' => '4' },
                   'version'     => '7',
-                  'credentials' => { 'endPoint' => '' }
+                  'credentials' => { 'endPoint' => '', 'loginId' => '', 'password' => '' }
               }],
-              'storageEnvironments'        => [ontap_environment(ontap)],
-              'sddcEnvironments'           => [],
-              'storageType'                => 'ontap_nfs',
-              'hypervisor'                 => 'kvm' }
+              'storageEnvironments'        => [{
+                  'provider'    => { '_id' => '2' },
+                  'version'     => '9',
+                  'credentials' => { 'endPoint' => '', 'loginId' => '', 'password' => '',
+                                     'skipSSLValidation' => false }
+              }],
+              'sddcEnvironments'           => [] }
         end
 
         def ontap_environment(ontap)
@@ -939,16 +1213,22 @@ module NetAppShift
                                  'skipSSLValidation' => !@verify_tls } }
         end
 
-        # TODO(lab): whether creating a source site also starts its discovery.
-        # If it does not, the first conversion's VM lookup rediscovers it.
+        # Creating a source site also kicks off its discovery, the VMs show up
+        # right away.
         def create_site(session_id, payload)
             response = api_post(session_id, SETUP_PORT, PATH_SITES, :body => payload)
+            id       = created_id(session_id, response, PATH_SITES, payload['name'], 'site')
 
-            created_id(session_id, response, PATH_SITES, payload['name'], 'site')
+            say("Created Shift site '#{payload['name']}' (#{id}).")
+            id
         end
 
-        # From the tenant in the login response. The appliance has a single
-        # connector, whose id is the literal "connector_id".
+        def say(message)
+            @notify ? @notify.call(message) : @logger.info("NetApp Shift: #{message}")
+        end
+
+        # Taken from the tenant in the login response. There's only one
+        # connector and its id is literally "connector_id".
         def connector_id
             return @connector_id if @connector_id
 
@@ -959,9 +1239,9 @@ module NetAppShift
             site.dig('sitePurpose', 'key')
         end
 
-        # Whether two endpoints are the same host, by name or by address: a
-        # site registered by IP address must still match a vCenter given by
-        # name, or OneSwap would create a second site for it.
+        # Compare hosts by name or resolved IP. A site registered with an IP
+        # still has to match --vcenter given as a hostname, otherwise we'd
+        # create a duplicate site.
         def same_host?(a, b)
             a = a.to_s.strip.downcase
             b = b.to_s.strip.downcase
@@ -984,7 +1264,7 @@ module NetAppShift
             end.reject(&:empty?)
         end
 
-        # "name (endpoint)" for each site of a purpose, for error messages.
+        # "name (endpoint), ..." for the sites with this purpose, used in errors.
         def describe_sites(sites, purpose)
             list = sites.select {|site| site_purpose(site) == purpose }.map do |site|
                 ends = Array(site['virtualizationEnvironments'])
@@ -996,21 +1276,22 @@ module NetAppShift
             list.empty? ? '(none)' : list.join(', ')
         end
 
-        # VM id => name of the resource group holding it.
+        # { VM id => name of the resource group it's in }
         def resource_groups_by_vm(session_id)
             api_list(session_id, SETUP_PORT, PATH_RESOURCE_GROUPS).each_with_object({}) do |rg, acc|
                 Array(rg['vms']).each {|vm| acc[vm['_id']] = rg['name'] }
             end
         end
 
-        # The source VMs by name, in the order asked for. Shift only knows the
-        # VMs of its last discovery, so a VM it has not seen triggers one.
+        # Look up the source VMs by name, in the order given. Shift only knows
+        # about VMs from its last discovery, so rediscover if one is missing.
         def resolve_source_vms(sites, names)
             vms     = source_vms(sites)
             missing = names - vms.map {|vm| vm['name'] }
 
             unless missing.empty?
-                @logger.info("NetApp Shift: #{missing.join(', ')} not discovered yet")
+                say("Shift has not discovered #{missing.join(', ')} yet; rediscovering source site " \
+                    "'#{sites[:source_name]}'...")
                 rediscover_source(sites)
 
                 vms     = source_vms(sites)
@@ -1035,7 +1316,8 @@ module NetAppShift
             names.map {|n| by_name[n].first }
         end
 
-        # A VM can be in one resource group only.
+        # Shift only allows a VM in one resource group, so fail early and say
+        # which group (and blueprint) already has it.
         def ensure_unprotected!(session_id, vms)
             held = vms.select {|vm| vm['protected'] }
             return if held.empty?
@@ -1047,8 +1329,8 @@ module NetAppShift
                 group = groups.find {|rg| Array(rg['vms']).any? {|v| v['_id'] == vm['_id'] } }
                 next vm['name'] unless group
 
-                # The blueprints of that group are what --shift-blueprint takes,
-                # such as the one an earlier run created for this batch.
+                # List the group's blueprints so the user knows what to pass
+                # to --shift-blueprint (e.g. the one an earlier run created).
                 bps = plans.select do |bp|
                     Array(bp['protectionGroups']).any? {|rg| rg['_id'] == group['_id'] }
                 end.map {|bp| "'#{bp['name']}' (#{bp['_id']})" }
@@ -1059,18 +1341,18 @@ module NetAppShift
 
             raise OperationError,
                   "Already in a Shift resource group: #{list.join(', ')}. A VM can only be in " \
-                  'one: convert it with --shift-blueprint and that group\'s blueprint, or delete ' \
-                  'the group in the Shift UI first.'
+                  'one, so convert it with --shift-blueprint and that group\'s blueprint. Add ' \
+                  '--shift-cleanup to delete the blueprint and group once the VMs are imported.'
         end
 
-        # Where Shift writes the converted disks: the root of the ONTAP volume
-        # behind the VMs' datastore.
+        # Tells Shift to write the converted disks to the root of the ONTAP
+        # volume behind the VMs' datastore.
         #
-        # @return [Array] the datastoreQtreeMapping, and the NFS export
-        #   ("host:/path") the disks will be on
+        # @return [Array] the datastoreQtreeMapping and the NFS export
+        #   ("host:/path") the disks will end up on
         def qtree_mapping(session_id, sites, vms, volume)
-            # From the disks rather than the VM's datastores, which also list
-            # where a mounted ISO lives.
+            # Use the disks' datastores, not the VM's, since those include
+            # wherever a mounted ISO lives.
             names = vms.flat_map do |vm|
                 Array(vm.dig('providerParams', 'vmDisks')).map {|d| d['datastoreName'] }
             end.compact.uniq
@@ -1115,13 +1397,9 @@ module NetAppShift
             [mapping, "#{storage['remoteHost']}:#{storage['remotePath']}"]
         end
 
-        # Payload as the Shift UI stored it for a conversion group, plus the
-        # replication schedule NetApp's client sends (unused by a one-off
-        # conversion).
-        #
-        # TODO(lab): built from what the appliance returns, not from a POST
-        # the UI was seen sending. Compare with the UI's request body, in
-        # particular the qtree mapping.
+        # Same fields the Shift UI stores for a conversion group, plus the
+        # replication schedule NetApp's client sends (not used for a one-off
+        # conversion). Tested in the lab, the disks land at the volume root.
         def create_resource_group(session_id, name, sites, vms, mapping)
             ids = vms.map {|vm| { '_id' => vm['_id'] } }
 
@@ -1150,12 +1428,12 @@ module NetAppShift
             created_id(session_id, response, PATH_RESOURCE_GROUPS, name, 'resource group')
         end
 
-        # A convert-only blueprint: no per-VM settings or network mappings,
-        # since nothing is built on the target, and no guest credentials.
-        #
-        # TODO(lab): empty vmSettings is what NetApp's client sends for a
-        # conversion; the UI filled them in per VM. Compare with the UI's
-        # request body.
+        # Convert-only blueprint. No network mappings or guest credentials
+        # since nothing gets built on the target. vmSettings has to be there
+        # though: Shift picks the VMs to convert from it, and with it empty
+        # every convert fails with ERSCSTEX019 ("all vms are already
+        # successful"). Seen in Shift's recovery log, the only convert that
+        # ran was of a blueprint the UI had filled them in for.
         def create_blueprint(session_id, name, sites, resource_group_id, vms)
             ids = vms.map {|vm| { '_id' => vm['_id'] } }
 
@@ -1173,31 +1451,80 @@ module NetAppShift
                                              'order'           => BOOT_ORDER }],
                     'vms'              => ids.map {|id| { 'vm' => id, 'order' => BOOT_ORDER } }
                 },
-                'vmSettings'       => [],
+                'vmSettings'       => vms.map {|vm| vm_settings(vm) },
                 'mappings'         => [],
                 'ipConfig'         => { 'type' => 'do_not_config', 'targetNetworks' => [] },
                 'serviceAccounts'  => [],
-                # Skips Shift's in-guest preparation (removing VMware Tools and
-                # the like), which needs guest credentials. OneSwap prepares
-                # the guest itself.
+                # Skip Shift's in-guest prep (VMware Tools removal etc.), which
+                # needs guest credentials. OneSwap does its own guest prep.
                 'overridePrepareVM' => true,
                 'targetDiskFormat'  => TARGET_DISK_FORMAT
             }
 
+            # No credentials in it, and Shift's validation errors don't say
+            # which VM a field belongs to.
+            @logger.debug("NetApp Shift: vmSettings #{JSON.generate(payload['vmSettings'])}")
             response = api_post(session_id, SETUP_PORT, PATH_BLUEPRINTS, :body => payload)
 
             created_id(session_id, response, PATH_BLUEPRINTS, name, 'blueprint')
         end
 
-        # The id of an object just created. NetApp's client reads '_id' off
-        # the response; if it is not there, the object is looked up by its
-        # name, which OneSwap makes unique.
+        # What the UI stores in vmSettings for each VM of a KVM conversion,
+        # copied from a blueprint made in the UI. Only the VM's own values
+        # change, see #vm_settings.
+        VM_SETTINGS = {
+            'ip' => '', 'subnetMask' => nil, 'gateway' => nil, 'dnsIP' => nil,
+            'powerOnFlag' => true, 'ipAllocType' => 'dynamic', 'vmGeneration' => '2',
+            'isSecureBootEnable' => false, 'retainMacAddress' => false,
+            'removeVMwareTools' => false, 'addVMwareTools' => nil,
+            'serviceAccount' => { 'loginId' => '', 'os' => nil },
+            'serviceAccountOverrideFlag' => false, 'storageClass' => nil, 'networkIps' => nil,
+            'instanceType' => nil, 'keyPairName' => nil, 'securityGroupIds' => [],
+            'assignPublicIp' => false, 'autoAssignPublicIp' => false,
+            'elasticIpAllocationId' => '', 'ebsVolumeType' => 'gp2',
+            'iamInstanceProfile' => nil, 'tags' => [], 'staticPrivateIp' => '',
+            'ec2NetworkOverrides' => [], 'removeQEMUAgent' => nil
+        }.freeze
+
+        # vmSettings entry for a VM, from Shift's own record of it.
+        def vm_settings(vm)
+            params = vm['providerParams'] || {}
+            host   = params['host'] || {}
+
+            networks = Array(params['networks']).map do |net|
+                { 'name'          => net['name'],
+                  'uuid'          => net['uuid'],
+                  'vlanId'        => net['vlanId'],
+                  'portGroupType' => port_group_type(net),
+                  'hostName'      => { 'uuid' => host['uuid'], 'name' => host['name'] } }
+            end
+
+            # Shift requires the name on create but doesn't store it, which is
+            # why the UI's stored entries don't have it. NetApp's client sends it.
+            VM_SETTINGS.merge('vm'             => { '_id' => vm['_id'] },
+                              'name'           => vm['name'],
+                              'numCPUs'        => vm['numCPUs'],
+                              'memoryMB'       => vm['memoryMB'],
+                              'networkDetails' => networks)
+        end
+
+        # The network uuid is base64 of "nw-><env id>-><name>_<type>", e.g.
+        # "...->vms_STANDARD_PORTGROUP", which is where the UI gets the type.
+        def port_group_type(net)
+            net['uuid'].to_s.unpack1('m').split('->').last.to_s.delete_prefix("#{net['name']}_")
+        end
+
+        # Id of an object we just created. NetApp's client reads '_id' from the
+        # response. If it's missing we look the object up by name, which is
+        # unique since we put a timestamp in it.
         def created_id(session_id, response, path, name, kind)
             id = response.is_a?(Hash) ? response['_id'] : nil
             id ||= api_list(session_id, SETUP_PORT, path).find {|o| o['name'] == name }&.dig('_id')
 
             raise OperationError, "Shift accepted the #{kind} '#{name}' but returned no id" if id.nil?
 
+            # INFO so the log always has the id. Clearing an execution needs it,
+            # and Shift stops showing it once the blueprint is deleted.
             @logger.info("NetApp Shift: created #{kind} '#{name}' (#{id})")
             id
         end
@@ -1222,11 +1549,30 @@ module NetAppShift
 
         # ---------------------------- transport --------------------------- #
 
-        # Open a session, yield its id, end the session. Re-entrant: nested
-        # calls reuse the open session rather than opening another.
-        def api_session
-            return yield(@session_id) if @session_id
+        public
 
+        # End the session, if one is open. Also done at exit.
+        def close
+            sid, @session_id = @session_id, nil
+            return unless sid
+
+            api_request(Net::HTTP::Post, SESSION_PORT, '/api/tenant/session/end',
+                        :body => { 'sessionId' => sid }, :session => sid)
+        rescue StandardError => e
+            @logger.warn("NetApp Shift: could not end session: #{e.message}")
+        end
+
+        private
+
+        # Yields the session id, logging in first if there's no session yet.
+        # The session is kept for the next calls (and polls) and ended at
+        # exit, instead of a login and logout around every call.
+        def api_session
+            login unless @session_id
+            yield @session_id
+        end
+
+        def login
             response = api_request(Net::HTTP::Post, SESSION_PORT, '/api/tenant/session',
                                    :body => { 'loginId' => @username,
                                               'password' => @password })
@@ -1238,32 +1584,53 @@ module NetAppShift
             @session_id   = sid
             @connector_id = Array(response.dig('tenant', 'connectors')).first&.dig('_id')
 
-            begin
-                yield sid
-            ensure
-                @session_id = nil
-                begin
-                    api_request(Net::HTTP::Post, SESSION_PORT, '/api/tenant/session/end',
-                                :body => { 'sessionId' => sid }, :session => sid)
-                rescue StandardError => e
-                    @logger.warn("NetApp Shift: could not end session: #{e.message}")
-                end
+            unless @close_at_exit
+                @close_at_exit = true
+                at_exit { close }
             end
+
+            sid
+        end
+
+        # Runs a request with the current session. When it has expired Shift
+        # answers 401 (ETSCVSES002: Active session not found), so log in again
+        # and retry once.
+        def with_session(session_id)
+            yield @session_id || session_id
+        rescue OperationError => e
+            raise unless e.http_status == 401
+
+            @logger.debug("NetApp Shift: session expired, logging in again (#{e.message})")
+            login
+            yield @session_id
         end
 
         def api_get(session_id, port, path, timeout: nil)
-            api_request(Net::HTTP::Get, port, path,
-                        :session => session_id, :timeout => timeout)
+            with_session(session_id) do |sid|
+                api_request(Net::HTTP::Get, port, path, :session => sid, :timeout => timeout)
+            end
         end
 
         def api_post(session_id, port, path, body: nil, timeout: nil)
-            api_request(Net::HTTP::Post, port, path,
-                        :session => session_id, :body => body, :timeout => timeout)
+            with_session(session_id) do |sid|
+                api_request(Net::HTTP::Post, port, path, :session => sid, :body => body, :timeout => timeout)
+            end
         end
 
-        # GET a paged setup collection and return its 'list'. The appliance
-        # has returned whole collections so far (30 VMs in one page); the page
-        # size is not documented, so a short page is reported, not followed.
+        # A file, such as the log zip.
+        def api_download(session_id, port, path)
+            with_session(session_id) do |sid|
+                api_request(Net::HTTP::Get, port, path, :session => sid, :timeout => 300, :raw => true)
+            end
+        end
+
+        def api_delete(session_id, port, path)
+            with_session(session_id) {|sid| api_request(Net::HTTP::Delete, port, path, :session => sid) }
+        end
+
+        # GET a setup collection and return its 'list'. So far the appliance
+        # has always returned everything in one page (30 VMs), and the page
+        # size isn't documented, so we just warn if it looks truncated.
         def api_list(session_id, port, path)
             response = api_get(session_id, port, path)
             list     = Array(response['list'])
@@ -1276,16 +1643,16 @@ module NetAppShift
             list
         end
 
-        # Shift appliances ship self-signed certificates, so by default they
-        # are accepted, as NetApp's own client does. With :verify_tls the
-        # certificate is checked against the system trust store, which also
-        # honours SSL_CERT_FILE and SSL_CERT_DIR.
+        # Shift ships with a self-signed cert, so we accept it by default like
+        # NetApp's client does. With :verify_tls it's checked against the
+        # system trust store (SSL_CERT_FILE and SSL_CERT_DIR work too).
         def tls_verify_mode
             @verify_tls ? OpenSSL::SSL::VERIFY_PEER : OpenSSL::SSL::VERIFY_NONE
         end
 
         # One JSON request.
-        def api_request(method_class, port, path, body: nil, session: nil, timeout: nil)
+        # @param raw [Boolean] return the body as is instead of parsed JSON
+        def api_request(method_class, port, path, body: nil, session: nil, timeout: nil, raw: false)
             timeout = (timeout || @timeouts[:http_timeout]).to_i
             uri     = URI.parse("#{@server}:#{port}#{path}")
             http    = Net::HTTP.new(uri.host, uri.port)
@@ -1305,6 +1672,7 @@ module NetAppShift
             response = http.request(request)
 
             raise_api_error(response, path) unless response.is_a?(Net::HTTPSuccess)
+            return response.body.to_s if raw
 
             response.body.to_s.empty? ? {} : JSON.parse(response.body)
         rescue JSON::ParserError => e
@@ -1339,7 +1707,8 @@ module NetAppShift
             message = (detail.is_a?(Hash) && detail['message']) ||
                       response.body.to_s[0, 300]
 
-            if code == ERR_ALREADY_EXECUTED || message.to_s.match?(/No further execution is allowed/i)
+            if [ERR_ALREADY_EXECUTED, ERR_ALREADY_CONVERTED].include?(code) ||
+               message.to_s.match?(/No further execution is allowed/i)
                 raise AlreadyExecuted.new(message.to_s,
                                           :code => code,
                                           :http_status => response.code.to_i)

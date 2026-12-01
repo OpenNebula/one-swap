@@ -66,6 +66,10 @@ require 'cgi'
 
 WORK_PATH = '/var/tmp'
 
+# Unbuffered even into a pipe or file (| tee), so the output stays in step
+# with the -v log lines on stderr instead of showing up minutes later.
+STDOUT.sync = true
+
 CommandParser::CmdParser.new(ARGV) do
     usage '`oneswap` <command> [<args>] [<options>]'
     version OpenNebulaHelper::ONE_VERSION
@@ -431,7 +435,9 @@ CommandParser::CmdParser.new(ARGV) do
     DRY_RUN = {
         :name => 'dry_run',
         :large => '--dry-run',
-        :description => 'Estimate conversion time without creating snapshots, images, or templates.'
+        :description => 'Estimate conversion time without creating snapshots, images, or templates. '\
+                        'With --shift, check everything a conversion needs and show what it would '\
+                        'create and how the disks would be imported, without changing anything.'
     }
 
     BENCHMARK_IMPORT = {
@@ -781,9 +787,18 @@ CommandParser::CmdParser.new(ARGV) do
                         'crash-consistent rather than quiesced.'
     }
 
+    SHIFT_CLEANUP = {
+        :name  => 'shift_cleanup',
+        :large => '--shift-cleanup',
+        :description => 'After every VM is imported, delete the Shift blueprint and its resource '\
+                        'groups (unless they hold other VMs too) and the converted disks still on '\
+                        'the mount.'
+    }
+
     SHIFT_OPTS = [SHIFT, SHIFT_USER, SHIFT_PASS, SHIFT_MOUNT, SHIFT_BLUEPRINT, SHIFT_VOLUME,
-                  SHIFT_ONTAP, SHIFT_ONTAP_USER, SHIFT_ONTAP_PASS, SHIFT_VERIFY_CERT, SHIFT_SKIP_CONVERSION, SHIFT_SKIP_COMPLIANCE, SHIFT_SKIP_MORPH,
-                  SHIFT_STRICT_MORPH, SHIFT_IGNORE_RUNNING_VMS]
+                  SHIFT_ONTAP, SHIFT_ONTAP_USER, SHIFT_ONTAP_PASS, SHIFT_VERIFY_CERT,
+                  SHIFT_SKIP_CONVERSION, SHIFT_SKIP_COMPLIANCE, SHIFT_SKIP_MORPH,
+                  SHIFT_STRICT_MORPH, SHIFT_IGNORE_RUNNING_VMS, SHIFT_CLEANUP]
 
     ESXI_OPTS = [ESXI, ESXI_USER, ESXI_PASS]
     V2V_OPTS = [V2V_PATH, LIBGUESTFS_PATH, WORK_DIR, FORMAT, VIRTIO, WIN_GA, LNX_GA, DELETE, VDDK, RHSRVANY, ROOT]
@@ -905,6 +920,15 @@ CommandParser::CmdParser.new(ARGV) do
 
             oneswap convert $VOPTS $SOPTS --shift-blueprint bp1 [vm-name]
 
+            - Check a Shift batch and see what it would do, without changing anything:
+
+            oneswap convert --vms vm-web-01,vm-db-01 $VOPTS $SOPTS --dry-run
+
+            - Download the Shift appliance's logs, or delete everything on it to start over:
+
+            /usr/lib/one/oneswap/scripts/shift_logs.rb [hours]
+            /usr/lib/one/oneswap/scripts/shift_reset.rb [--delete]
+
     EOT
 
     command :convert, conv_desc, [:vm_name, nil], :options => CONVERT_OPTS do
@@ -1004,7 +1028,6 @@ CommandParser::CmdParser.new(ARGV) do
                 incompatible_shift << '--esxi' if options[:esxi_ip]
                 incompatible_shift << '--download-stripes' if (options[:download_stripes] || 1).to_i > 1
                 incompatible_shift << '--clone' if options[:clone]
-                incompatible_shift << '--dry-run' if options[:dry_run]
 
                 if !incompatible_shift.empty?
                     raise "--shift cannot be combined with #{incompatible_shift.join(', ')}."
@@ -1125,19 +1148,33 @@ CommandParser::CmdParser.new(ARGV) do
                           '--shift-blueprint to convert those of an existing blueprint.'
                 end
 
+                # Checks and prints what the run would do, changes nothing.
+                exit helper.shift_dry_run(requested, options) if options[:dry_run]
+
                 helper.ensure_importable_shift_vms!(requested, options)
 
                 unless options[:shift_skip_conversion]
                     # Without a blueprint, one is created for exactly this batch.
                     options[:shift_blueprint] ||= helper.shift_create_blueprint(requested, options)
-                    helper.shift_execute_blueprint(options)
+                    helper.shift_execute_blueprint(options, requested)
                 end
 
                 if requested.size > 1
-                    exit helper.convert_vm_list(requested, options)
+                    rc = helper.convert_vm_list(requested, options)
                 else
                     helper.convert(requested.first, options)
+                    rc = 0
                 end
+
+                if options[:shift_cleanup]
+                    if rc.zero?
+                        helper.shift_cleanup(requested, options)
+                    else
+                        puts 'Skipping --shift-cleanup since not every VM was imported.'
+                    end
+                end
+
+                exit rc
             elsif vm_list
                 exit helper.convert_batch(vm_list, options)
             elsif vm_names

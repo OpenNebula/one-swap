@@ -1,7 +1,7 @@
 .\" generated with Ronn/v0.7.3
 .\" http://github.com/rtomayko/ronn/tree/0.7.3
 .
-.TH "ONESWAP" "1" "May 2025" "" "oneswap(1) -- OpenNebula OneSwap Tool"
+.TH "ONESWAP" "1" "November 2026" "" "oneswap(1) -- OpenNebula OneSwap Tool"
 .
 .SH "NAME"
 \fBoneswap\fR \- OpenNebula OneSwap Tool
@@ -13,9 +13,14 @@
 .
 .nf
 
- \-\-accept\-cert               Accept self\-signed or untrusted SSL
-                           certificates when connecting to vCenter over
-                           HTTPS\.
+ \-\-accept\-cert             Accept SSL certificates for vCenter connections
+ \-\-allow\-local\-path\-remote Allow local PATH image allocation when OpenNebula
+                           endpoint appears remote\. Use only when work_dir
+                           is shared at the same path\.
+ \-\-benchmark\-export        Benchmark source export during regular \-\-dry\-run
+                           using a temporary datastore file\.
+ \-\-benchmark\-import        Benchmark OpenNebula image import during
+                           \-\-dry\-run using a temporary image\.
  \-\-clone                   Trigger a VM full clone and convert that clone
                            without requiring to poweroff the original VM
  \-c, \-\-cluster text        Filter by Cluster name containing text
@@ -24,10 +29,22 @@
  \-\-context\-package /path/to/context/ Directory with the context packages for
                            guest OS injection, will search by default in
                            /usr/share/one/context
+ \-\-context\-fail\-on\-low\-space Fail the disk conversion instead of warning and
+                           skipping when the guest root filesystem free
+                           space is below \-\-context\-min\-free\.
+ \-\-context\-min\-free MB     Minimum free space (in MB) required on the guest
+                           root filesystem before context injection\. If
+                           free space is below this threshold oneswap warns
+                           and skips injection (or fails the disk
+                           conversion with \-\-context\-fail\-on\-low\-space)\.
+                           Set to 0 to disable the check\. Default: 1024
+ \-\-context\-timeout SECONDS Maximum time (in seconds) allowed for each
+                           context injection command before it is aborted\.
+                           Set to 0 to disable\. Default: 600
  \-\-cpu cpus                The Physical CPU allowed in integer format in
                            OpenNebula\. Default is to match CPU cores in
                            vCenter\.
- \-\-cpu\-features features  Comma\-separated CPU model features to require in
+ \-\-cpu\-features features   Comma\-separated CPU model features to require in
                            OpenNebula\. Requires \-\-cpu\-model\.
  \-\-cpu\-model model_type    Set a Specific CPU model in OpenNebula\. Default
                            is None
@@ -40,12 +57,28 @@
  \-\-delete\-after            Removes the leftover conversion directory in the
                            working directory which contains the converted
                            VM disks and descriptor files
+ \-\-delta                   Convert the VM with reduced downtime using
+                           snapshots\. Requires ESXi host paswordless root
+                           SSH access\.
+ \-\-delta\-cleanup           Clean up prepared delta state, snapshot, and
+                           temporary files\.
+ \-\-delta\-commit            Run only the delta final phase from prepared
+                           state\.
+ \-\-delta\-prepare           Run only the delta base phase and persist state
+                           for a later dry\-run or commit\.
  \-\-dev\-prefix sd           The Dev Prefix to use on the disks in OpenNebula\.
                            ex: sd, hd, vd, xvd\. Default is none
  \-\-disable\-contextualization Remove default contextualization options in
                            OpenNebula\. Default is for Network and SSH
                            contextualization to be enabled\.
- \-\-endpoint endpoint       URL of OpenNebula xmlrpc frontend
+ \-\-download\-stripes N      Parallel HTTP range downloads for hybrid
+                           datastore transfers only\. Default: 1
+ \-\-dry\-run                 Estimate conversion time without creating
+                           snapshots, images, or templates\. With \-\-shift,
+                           check everything a conversion needs and show
+                           what it would create and how the disks would be
+                           imported, without changing anything\.
+ \-\-endpoint endpoint       URL of OpenNebula RPC frontend
  \-\-esxi ip                 Transfer directly from ESXi host instead using
                            provided IP, may be useful if vCenter download
                            is slow\. Requires SSH access to ESXi host\. The
@@ -54,6 +87,12 @@
  \-\-esxi\-pass password      ESXi password for SSH login\. Required for direct
                            ESXi transfer\.
  \-\-esxi\-user username      ESXi username for SSH login, default: root
+ \-\-expand [x=prop,y=prop]  Expands the columns size to fill the terminal\.
+                           For example: $onevm list \-\-expand
+                           name=0\.4,group=0\.6 will expand name 40% and
+                           group 60%\. $onevm list \-\-expand name,group will
+                           expand name and group based on its size\.$onevm
+                           list \-\-expand will expand all columns\.
  \-\-fallback                If the virt\-v2v conversion fails, attempt the
                            OpenNebula Custom Conversion process\.
  \-f, \-\-format type         Disk format [ qcow2 | raw ], Default: qcow2
@@ -69,6 +108,7 @@
                            type required\.
  \-\-graphics\-type type      The Graphics type to enable in OpenNebula\.
                            Options: [vnc, sdl, spice]
+ \-\-grpc                    Use gRPC protocol to connect to OpenNebula
  \-h, \-\-help                Show this message
  \-\-http\-host host          IP of this machine to transfer images over HTTP,
                            will also try to detect it if not specified
@@ -78,13 +118,16 @@
                            separate oneswap server
  \-\-hybrid                  Download the disk using rbvmomi2, then convert
                            the vm using virt\-v2v locally\.
- \-\-download\-stripes N     Parallel HTTP range downloads for hybrid datastore
-                           transfers only\. Requires \-\-hybrid when N > 1\.
-                           Default: 1
  \-\-img\-wait sec            The maximum time in seconds to wait for
                            OpenNebula to copy each image\. Default: until
                            the copy ends
- \-\-machine machine_type     Set the KVM machine type in OpenNebula\.
+ \-\-inject\-dns host|ip      Pass \'host\' to copy the host\'s /etc/resolv\.conf
+                           or pass one or more comma\-separated DNS server
+                           IPs (e\.g\. 8\.8\.8\.8 or 8\.8\.8\.8,1\.1\.1\.1) to
+                           generate a custom resolv\.conf\.
+ \-\-libguestfs\-path /path/to/libguestfs\-appliance Path to prebuilt libguestfs
+                           appliance for non\-root execution
+ \-\-machine machine_type    Set the KVM machine type in OpenNebula\.
  \-\-memory\-max memorymb     The Max Memory allowed in MB in OpenNebula\.
                            Memory Hot Add required in VMware\.
  \-n, \-\-name text           Filter by name containing text
@@ -92,18 +135,19 @@
                            OpenNebula does not match the name of a vCenter
                            network, assign to this OpenNebula Network ID
                            instead\.
+ \-\-no\-expand               Disable expand
  \-\-one\-cluster id          ID of the Cluster in OpenNebula the VM Template
                            should be scheduled to
- \-\-one\-group group         Assign migrated objects (images, VM template) to
-                           this OpenNebula group (name or numeric ID)\.
  \-\-one\-sys\-ds id           ID of the System Datastore in OpenNebula the VM
                            should be scheduled to
- \-\-one\-user user           Assign migrated objects (images, VM template) to
-                           this OpenNebula user (name or numeric ID)\.
  \-\-one\-ds\-cluster id       ID of the Cluster in OpenNebula the System
                            Datastore should be scheduled to
+ \-\-one\-group group         Assign migrated objects (images, VM template) to
+                           this OpenNebula group (name or numeric ID)
  \-\-one\-host id             ID of the Host in OpenNebula the VM Template
                            should be scheduled to
+ \-\-one\-user user           Assign migrated objects (images, VM template) to
+                           this OpenNebula user (name or numeric ID)
  \-\-ova ova\.ova             File name or path to OVA files folder in case the
                            guest was exported as a "Folder of files" or if
                            the OVA has been previously unpacked
@@ -117,6 +161,60 @@
                            VMware tools from the VM
  \-\-root option             Choose the root filesystem to be converted\. Can
                            be ask, single, first or /dev/sdX
+ \-\-shift server            NetApp Shift Toolkit appliance URL (scheme and
+                           host, no port)\. Converts disks through Shift
+                           instead of virt\-v2v\. OneSwap creates a resource
+                           group and blueprint for the requested VMs,
+                           unless \-\-shift\-blueprint names one\.
+ \-\-shift\-blueprint name    Name or id of a Shift blueprint (DR plan) created
+                           in the Shift UI, to execute instead of creating
+                           one\. One execution converts every VM in its
+                           resource group(s); without a VM name, \-\-vms or
+                           \-\-vm\-list, all are imported\.
+ \-\-shift\-cleanup           After every VM is imported, delete the Shift
+                           blueprint and its resource groups (unless they
+                           hold other VMs too) and the converted disks
+                           still on the mount\.
+ \-\-shift\-ignore\-running\-vms Convert even if VMs in the blueprint are still
+                           powered on\. Shift takes a point\-in\-time
+                           snapshot, so the resulting disks are
+                           crash\-consistent rather than quiesced\.
+ \-\-shift\-mount /path/to/mount Local mount point of the source NFS datastore
+                           where Shift writes the converted qcow2 disks\.
+                           When the image datastore is on this mount, the
+                           disks are moved into it instead of copied\.
+ \-\-shift\-ontap host        ONTAP cluster management address\. With
+                           \-\-shift\-ontap\-user and \-\-shift\-ontap\-pass,
+                           OneSwap creates the Shift source site (with the
+                           \-\-vcenter credentials) and KVM target site if
+                           they do not exist yet\.
+ \-\-shift\-ontap\-pass password ONTAP password, for creating the Shift sites\.
+ \-\-shift\-ontap\-user username ONTAP username, for creating the Shift sites\.
+ \-\-shift\-pass password     NetApp Shift password\.
+ \-\-shift\-skip\-compliance   Skip the Shift compliance check but still trigger
+                           the blueprint\. Useful when it has already been
+                           checked, or when resuming\.
+ \-\-shift\-skip\-conversion   Skip the Shift compliance check, trigger and
+                           wait; import qcow2 disks already present on
+                           \-\-shift\-mount (re\-runs and recovery)\.
+ \-\-shift\-skip\-morph        Import the converted disks without running
+                           virt\-v2v\-in\-place\. For guests virt\-v2v cannot
+                           convert (Alpine and other minimal distributions)
+                           that already carry virtio drivers and boot under
+                           KVM\.
+ \-\-shift\-strict\-morph      Fail a VM whose OS morph (virt\-v2v\-in\-place)
+                           fails\. By default it is imported without the
+                           morph, with a warning naming the failed command\.
+ \-\-shift\-user username     NetApp Shift username\.
+ \-\-shift\-verify\-cert       Verify the Shift appliance\'s TLS certificate
+                           against the system trust store, and have the
+                           Shift sites OneSwap creates verify vCenter\'s and
+                           ONTAP\'s\. By default self\-signed certificates are
+                           accepted\.
+ \-\-shift\-volume name       ONTAP volume behind the VMs\' datastore, for the
+                           blueprint OneSwap creates\. Defaults to the last
+                           component of its NFS path, which is the volume
+                           name at its default junction path\.
  \-\-skip\-context            Skips the injection of the context package
  \-\-skip\-ip                 Do not pull IP from vCenter to be created in
                            OpenNebula
@@ -138,10 +236,10 @@
                            Default is to match CPU cores in vCenter
  \-\-vcpu\-max vcpumax        The Max vCPU allowed in integer format in
                            OpenNebula\. CPU Hot Add required in VMware\.
+ \-\-vddk\-config /path/to/vddk\.conf Optional VMware VDDK/OpenVDDK
+                           configuration file (requires \-\-vddk)
  \-\-vddk /path/to/vddk/     Full path to the VDDK library, required for VDDK
                            based transfer
- \-\-vddk\-config /path/to/vddk.conf Optional VMware VDDK/OpenVDDK
-                           configuration file (requires \-\-vddk)
  \-v, \-\-verbose             Verbose mode
  \-V, \-\-version             Show version and copyright information
  \-\-virt\-tools /path/to/virt\-tools Path to the directory containing
@@ -150,18 +248,23 @@
                            https://github\.com/rwmjones/rhsrvany\.
  \-\-virtio /path/to/iso     Full path of the win\-virtio ISO file\. Required to
                            inject virtio drivers to Windows Guests
+ \-\-vm\-list /path/to/vms\.txt Path to a file containing one VM name per line
+                           for batch conversion\. Empty lines and lines
+                           starting with # are ignored\.
+ \-\-vms vm1,vm2,\.\.\.         Comma\-separated list of VM names for batch
+                           conversion\.
  \-\-vmdk vmdk\.vmdk          Full VMDK file path to import\.
  \-\-vpass password          The password for the user
  \-\-vuser username          The username to interact with vCenter
  \-w, \-\-work\-dir directory  Directory where disk conversion takes place, will
-                           make subdir for each VM, Default: /var/tmp/
+                           make subdir for each VM, Default: /var/tmp
 .
 .fi
 .
 .SH "COMMANDS"
 .
 .IP "\(bu" 4
-convert \fIvm_name\fR Convert a vCenter Virtual Machine
+convert [\fIvm_name\fR] Convert a vCenter Virtual Machine
 .
 .IP "" 4
 .
@@ -187,11 +290,32 @@ Examples:
 
     oneswap convert vm\-1234 $VOPTS \-\-custom
 
-    \- Convert through a NetApp Shift blueprint (all VMs in the blueprint, or one by name):
+    \- Convert a batch of VMs from a list file (one VM name per line, # for comments):
 
-    SOPTS=\'\-\-shift https://12\.34\.56\.80 \-\-shift\-user admin \-\-shift\-pass changeme123\'
-    oneswap convert $VOPTS $SOPTS \-\-shift\-blueprint bp1 \-\-shift\-mount /mnt/shift [vm\-name]
-valid options: accept_cert, clone, config_file, context, context_fail_on_low_space, context_min_free, context_timeout, cpu, cpu_features, cpu_model, custom_convert, datastore, delete, dev_prefix, disable_contextualization, download_stripes, esxi_ip, esxi_pass, esxi_user, fallback, format, graphics_command, graphics_keymap, graphics_listen, graphics_password, graphics_port, graphics_type, http_host, http_port, http_transfer, hybrid, img_wait, inject_dns, machine, memory_max, network, one_cluster, one_datastore, one_datastore_cluster, one_host, persistent_img, port, qemu_ga_linux, qemu_ga_win, remove_vmtools, root, shift, shift_blueprint, shift_mount, shift_pass, shift_skip_conversion, shift_user, skip_ip, skip_mac, skip_prechecks, uefi_path, uefi_sec_path, v2v_path, v2v_path, vcenter, vcpu, vcpu_max, vddk_config, vddk_path, virt_tools, virtio_path, vpass, vuser, work_dir
+    oneswap convert \-\-vm\-list vms\.txt $VOPTS [\-\-fallback|\-\-custom|\-\-hybrid]
+
+    \- Convert a batch of VMs specified inline (comma\-separated):
+
+    oneswap convert \-\-vms vm\-web\-01,vm\-db\-01,vm\-app\-01 $VOPTS [\-\-fallback|\-\-custom|\-\-hybrid]
+
+    \- Convert a batch through NetApp Shift, which OneSwap creates a blueprint for:
+
+    SOPTS=\'\-\-shift https://12\.34\.56\.80 \-\-shift\-user admin \-\-shift\-pass changeme123 \-\-shift\-mount /mnt/shift\'
+    oneswap convert \-\-vms vm\-web\-01,vm\-db\-01 $VOPTS $SOPTS
+
+    \- Convert through a blueprint created in the Shift UI (all its VMs, or one by name):
+
+    oneswap convert $VOPTS $SOPTS \-\-shift\-blueprint bp1 [vm\-name]
+
+    \- Check a Shift batch and see what it would do, without changing anything:
+
+    oneswap convert \-\-vms vm\-web\-01,vm\-db\-01 $VOPTS $SOPTS \-\-dry\-run
+
+    \- Download the Shift appliance\'s logs, or delete everything on it to start over:
+
+    /usr/lib/one/oneswap/scripts/shift_logs\.rb [hours]
+    /usr/lib/one/oneswap/scripts/shift_reset\.rb [\-\-delete]
+valid options: accept_cert, allow_local_path_remote, benchmark_export, benchmark_import, clone, config_file, context, context_fail_on_low_space, context_min_free, context_timeout, cpu, cpu_features, cpu_model, custom_convert, datastore, delete, delta, delta_cleanup, delta_commit, delta_prepare, dev_prefix, disable_contextualization, download_stripes, dry_run, esxi_ip, esxi_pass, esxi_user, fallback, format, graphics_command, graphics_keymap, graphics_listen, graphics_password, graphics_port, graphics_type, http_host, http_port, http_transfer, hybrid, img_wait, inject_dns, libguestfs_path, machine, memory_max, network, one_cluster, one_datastore, one_datastore_cluster, one_group, one_host, one_user, persistent_img, port, qemu_ga_linux, qemu_ga_win, remove_vmtools, root, shift, shift_blueprint, shift_cleanup, shift_ignore_running_vms, shift_mount, shift_ontap, shift_ontap_pass, shift_ontap_user, shift_pass, shift_skip_compliance, shift_skip_conversion, shift_skip_morph, shift_strict_morph, shift_user, shift_verify_cert, shift_volume, skip_ip, skip_mac, skip_prechecks, uefi_path, uefi_sec_path, v2v_path, v2v_path, vcenter, vcpu, vcpu_max, vddk_config, vddk_path, virt_tools, virtio_path, vm_list, vm_names, vpass, vuser, work_dir
 .
 .fi
 .
@@ -217,7 +341,7 @@ Examples:
    \- import Image from an VMDK file:
 
      oneswap import \-\-vmdk disk\.vmdk
-valid options: context_fail_on_low_space, context_min_free, context_timeout, datastore, delete, format, inject_dns, network, ova, qemu_ga_linux, qemu_ga_win, remove_vmtools, root, skip_context, uefi_path, uefi_sec_path, v2v_path, vddk_path, virt_tools, virtio_path, vmdk, work_dir
+valid options: context_fail_on_low_space, context_min_free, context_timeout, datastore, delete, format, inject_dns, libguestfs_path, network, one_group, one_user, ova, qemu_ga_linux, qemu_ga_win, remove_vmtools, root, skip_context, uefi_path, uefi_sec_path, v2v_path, vddk_path, virt_tools, virtio_path, vmdk, work_dir
 .
 .fi
 .
@@ -243,7 +367,21 @@ Examples:
    \- listing available vms in a Datacenter and Cluster:
 
      oneswap list vms \-\-datacenter DCName \-\-cluster Cluster2
-valid options: accept_cert, cluster, datacenter, name, port, state, vcenter, vpass, vuser
+
+   \- listing the VMs NetApp Shift sees at the source site of a vCenter,
+     and the resource group already holding each:
+
+     SOPTS=\'\-\-shift https://12\.34\.56\.80 \-\-shift\-user admin \-\-shift\-pass changeme123\'
+     oneswap list vms $SOPTS \-\-vcenter 12\.34\.56\.78
+
+   \- listing the NetApp Shift blueprints available to convert:
+
+     oneswap list blueprints $SOPTS
+
+   \- listing the VMs a blueprint covers, which is what it will convert:
+
+     oneswap list vms $SOPTS \-\-shift\-blueprint bp1
+valid options: accept_cert, cluster, datacenter, expand, name, no_expand, port, shift, shift_blueprint, shift_pass, shift_user, shift_verify_cert, state, vcenter, vpass, vuser
 .
 .fi
 .
@@ -266,4 +404,4 @@ text String
 .IP "" 0
 .
 .SH "VERSION"
-OpenNebula 6\.99\.85 Copyright 2002\-2025, OpenNebula Project, OpenNebula Systems
+OpenNebula 7\.4\.3 Copyright 2002\-2026, OpenNebula Project, OpenNebula Systems
