@@ -66,6 +66,10 @@ require 'cgi'
 
 WORK_PATH = '/var/tmp'
 
+# Unbuffered even into a pipe or file (| tee), so the output stays in step
+# with the -v log lines on stderr instead of showing up minutes later.
+STDOUT.sync = true
+
 CommandParser::CmdParser.new(ARGV) do
     usage '`oneswap` <command> [<args>] [<options>]'
     version OpenNebulaHelper::ONE_VERSION
@@ -424,7 +428,9 @@ CommandParser::CmdParser.new(ARGV) do
     DRY_RUN = {
         :name => 'dry_run',
         :large => '--dry-run',
-        :description => 'Estimate conversion time without creating snapshots, images, or templates.'
+        :description => 'Estimate conversion time without creating snapshots, images, or templates. '\
+                        'With --shift, check everything a conversion needs and show what it would '\
+                        'create and how the disks would be imported, without changing anything.'
     }
 
     BENCHMARK_IMPORT = {
@@ -660,8 +666,8 @@ CommandParser::CmdParser.new(ARGV) do
         :name  => 'shift',
         :large => '--shift server',
         :description => 'NetApp Shift Toolkit appliance URL (scheme and host, no port). '\
-                        'Converts disks through a pre-created Shift blueprint instead of virt-v2v. '\
-                        'Without a VM name, --vms or --vm-list, every VM in the blueprint is imported.',
+                        'Converts disks through Shift instead of virt-v2v. OneSwap creates a resource '\
+                        'group and blueprint for the requested VMs, unless --shift-blueprint names one.',
         :format => String
     }
 
@@ -683,16 +689,65 @@ CommandParser::CmdParser.new(ARGV) do
         :name  => 'shift_mount',
         :large => '--shift-mount /path/to/mount',
         :description => 'Local mount point of the source NFS datastore where Shift '\
-                        'writes the converted qcow2 disks.',
+                        'writes the converted qcow2 disks. When the image datastore is on '\
+                        'this mount, the disks are moved into it instead of copied.',
         :format => String
     }
 
     SHIFT_BLUEPRINT = {
         :name  => 'shift_blueprint',
         :large => '--shift-blueprint name',
-        :description => 'Name of the pre-created Shift blueprint (DR plan) to execute. '\
-                        'One execution converts every VM in its resource group(s).',
+        :description => 'Name or id of a Shift blueprint (DR plan) created in the Shift UI, to '\
+                        'execute instead of creating one. One execution converts every VM in its '\
+                        'resource group(s); without a VM name, --vms or --vm-list, all are imported.',
         :format => String
+    }
+
+    SHIFT_VOLUME = {
+        :name  => 'shift_volume',
+        :large => '--shift-volume name',
+        :description => 'ONTAP volume behind the VMs\' datastore, for the blueprint OneSwap creates. '\
+                        'Defaults to the last component of its NFS path, which is the volume name '\
+                        'at its default junction path.',
+        :format => String
+    }
+
+    SHIFT_ONTAP = {
+        :name  => 'shift_ontap',
+        :large => '--shift-ontap host',
+        :description => 'ONTAP cluster management address. With --shift-ontap-user and '\
+                        '--shift-ontap-pass, OneSwap creates the Shift source site (with the '\
+                        '--vcenter credentials) and KVM target site if they do not exist yet.',
+        :format => String
+    }
+
+    SHIFT_ONTAP_USER = {
+        :name  => 'shift_ontap_user',
+        :large => '--shift-ontap-user username',
+        :description => 'ONTAP username, for creating the Shift sites.',
+        :format => String
+    }
+
+    SHIFT_ONTAP_PASS = {
+        :name  => 'shift_ontap_pass',
+        :large => '--shift-ontap-pass password',
+        :description => 'ONTAP password, for creating the Shift sites.',
+        :format => String
+    }
+
+    SHIFT_VERIFY_CERT = {
+        :name  => 'shift_verify_cert',
+        :large => '--shift-verify-cert',
+        :description => 'Verify the Shift appliance\'s TLS certificate against the system trust '\
+                        'store, and have the Shift sites OneSwap creates verify vCenter\'s and '\
+                        'ONTAP\'s. By default self-signed certificates are accepted.'
+    }
+
+    SHIFT_STRICT_MORPH = {
+        :name  => 'shift_strict_morph',
+        :large => '--shift-strict-morph',
+        :description => 'Fail a VM whose OS morph (virt-v2v-in-place) fails. By default it is '\
+                        'imported without the morph, with a warning naming the failed command.'
     }
 
     SHIFT_SKIP_CONVERSION = {
@@ -725,17 +780,26 @@ CommandParser::CmdParser.new(ARGV) do
                         'crash-consistent rather than quiesced.'
     }
 
-    SHIFT_OPTS = [SHIFT, SHIFT_USER, SHIFT_PASS, SHIFT_MOUNT, SHIFT_BLUEPRINT,
+    SHIFT_CLEANUP = {
+        :name  => 'shift_cleanup',
+        :large => '--shift-cleanup',
+        :description => 'After every VM is imported, delete the Shift blueprint and its resource '\
+                        'groups (unless they hold other VMs too) and the converted disks still on '\
+                        'the mount.'
+    }
+
+    SHIFT_OPTS = [SHIFT, SHIFT_USER, SHIFT_PASS, SHIFT_MOUNT, SHIFT_BLUEPRINT, SHIFT_VOLUME,
+                  SHIFT_ONTAP, SHIFT_ONTAP_USER, SHIFT_ONTAP_PASS, SHIFT_VERIFY_CERT,
                   SHIFT_SKIP_CONVERSION, SHIFT_SKIP_COMPLIANCE, SHIFT_SKIP_MORPH,
-                  SHIFT_IGNORE_RUNNING_VMS]
+                  SHIFT_STRICT_MORPH, SHIFT_IGNORE_RUNNING_VMS, SHIFT_CLEANUP]
 
     ESXI_OPTS = [ESXI, ESXI_USER, ESXI_PASS]
     V2V_OPTS = [V2V_PATH, LIBGUESTFS_PATH, WORK_DIR, FORMAT, VIRTIO, WIN_GA, LNX_GA, DELETE, VDDK, RHSRVANY, ROOT]
     HTTP_OPTS = [HTTP_TRANSFER, HTTP_HOST, HTTP_PORT, ALLOW_LOCAL_PATH_REMOTE]
 
-    # Listing from Shift needs the appliance and a blueprint, but none of the
-    # conversion-side options (mount, skip-conversion).
-    SHIFT_LIST_OPTS = [SHIFT, SHIFT_USER, SHIFT_PASS, SHIFT_BLUEPRINT]
+    # Listing from Shift needs the appliance (and a blueprint, or --vcenter for
+    # its source site), but none of the conversion-side options.
+    SHIFT_LIST_OPTS = [SHIFT, SHIFT_USER, SHIFT_PASS, SHIFT_BLUEPRINT, SHIFT_VERIFY_CERT]
 
     # CLIHelper::SIZE is deliberately left out: its short flag is -s, which is
     # already the short flag for --state above.
@@ -769,9 +833,14 @@ CommandParser::CmdParser.new(ARGV) do
 
              oneswap list vms --datacenter DCName --cluster Cluster2
 
-           - listing the NetApp Shift blueprints available to convert:
+           - listing the VMs NetApp Shift sees at the source site of a vCenter,
+             and the resource group already holding each:
 
              SOPTS='--shift https://12.34.56.80 --shift-user admin --shift-pass changeme123'
+             oneswap list vms $SOPTS --vcenter 12.34.56.78
+
+           - listing the NetApp Shift blueprints available to convert:
+
              oneswap list blueprints $SOPTS
 
            - listing the VMs a blueprint covers, which is what it will convert:
@@ -835,10 +904,23 @@ CommandParser::CmdParser.new(ARGV) do
 
             oneswap convert --vms vm-web-01,vm-db-01,vm-app-01 $VOPTS [--fallback|--custom|--hybrid]
 
-            - Convert through a NetApp Shift blueprint (all VMs in the blueprint, or one by name):
+            - Convert a batch through NetApp Shift, which OneSwap creates a blueprint for:
 
-            SOPTS='--shift https://12.34.56.80 --shift-user admin --shift-pass changeme123'
-            oneswap convert $VOPTS $SOPTS --shift-blueprint bp1 --shift-mount /mnt/shift [vm-name]
+            SOPTS='--shift https://12.34.56.80 --shift-user admin --shift-pass changeme123 --shift-mount /mnt/shift'
+            oneswap convert --vms vm-web-01,vm-db-01 $VOPTS $SOPTS
+
+            - Convert through a blueprint created in the Shift UI (all its VMs, or one by name):
+
+            oneswap convert $VOPTS $SOPTS --shift-blueprint bp1 [vm-name]
+
+            - Check a Shift batch and see what it would do, without changing anything:
+
+            oneswap convert --vms vm-web-01,vm-db-01 $VOPTS $SOPTS --dry-run
+
+            - Download the Shift appliance's logs, or delete everything on it to start over:
+
+            /usr/lib/one/oneswap/scripts/shift_logs.rb [hours]
+            /usr/lib/one/oneswap/scripts/shift_reset.rb [--delete]
 
     EOT
 
@@ -939,7 +1021,6 @@ CommandParser::CmdParser.new(ARGV) do
                 incompatible_shift << '--esxi' if options[:esxi_ip]
                 incompatible_shift << '--download-stripes' if (options[:download_stripes] || 1).to_i > 1
                 incompatible_shift << '--clone' if options[:clone]
-                incompatible_shift << '--dry-run' if options[:dry_run]
 
                 if !incompatible_shift.empty?
                     raise "--shift cannot be combined with #{incompatible_shift.join(', ')}."
@@ -949,7 +1030,10 @@ CommandParser::CmdParser.new(ARGV) do
                 missing_shift << '--shift-user' unless options[:shift_user]
                 missing_shift << '--shift-pass' unless options[:shift_pass]
                 missing_shift << '--shift-mount' unless options[:shift_mount]
-                missing_shift << '--shift-blueprint' unless options[:shift_blueprint]
+                if options[:shift_ontap]
+                    missing_shift << '--shift-ontap-user' unless options[:shift_ontap_user]
+                    missing_shift << '--shift-ontap-pass' unless options[:shift_ontap_pass]
+                end
 
                 if !missing_shift.empty?
                     raise "--shift requires #{missing_shift.join(', ')}."
@@ -1034,33 +1118,56 @@ CommandParser::CmdParser.new(ARGV) do
                 # The blueprint is the unit of conversion: one execution
                 # converts every VM in its resource group(s), so trigger it
                 # once here and let the loop below only import.
-                blueprint_vms = helper.shift_blueprint_vm_names(options)
-
                 requested = if vm_name
                                 [vm_name]
                             elsif vm_names
                                 vm_names.split(',').map(&:strip).reject(&:empty?)
                             elsif vm_list
                                 helper.read_vm_list(vm_list)
-                            else
-                                blueprint_vms
                             end
-                raise 'No VM names requested.' if requested.empty?
 
-                unknown = requested - blueprint_vms
-                if !unknown.empty?
-                    raise "Not in blueprint '#{options[:shift_blueprint]}': "\
-                          "#{unknown.join(', ')}. Blueprint VMs: #{blueprint_vms.join(', ')}"
+                if options[:shift_blueprint]
+                    blueprint_vms = helper.shift_blueprint_vm_names(options)
+                    requested ||= blueprint_vms
+                    raise 'No VM names requested.' if requested.empty?
+
+                    unknown = requested - blueprint_vms
+                    if !unknown.empty?
+                        raise "Not in blueprint '#{options[:shift_blueprint]}': "\
+                              "#{unknown.join(', ')}. Blueprint VMs: #{blueprint_vms.join(', ')}"
+                    end
+                elsif requested.nil? || requested.empty?
+                    raise 'Provide the VMs to convert (a VM name, --vms or --vm-list), or '\
+                          '--shift-blueprint to convert those of an existing blueprint.'
                 end
+
+                # Checks and prints what the run would do, changes nothing.
+                exit helper.shift_dry_run(requested, options) if options[:dry_run]
 
                 helper.ensure_importable_shift_vms!(requested, options)
-                helper.shift_execute_blueprint(options) unless options[:shift_skip_conversion]
+
+                unless options[:shift_skip_conversion]
+                    # Without a blueprint, one is created for exactly this batch.
+                    options[:shift_blueprint] ||= helper.shift_create_blueprint(requested, options)
+                    helper.shift_execute_blueprint(options, requested)
+                end
 
                 if requested.size > 1
-                    exit helper.convert_vm_list(requested, options)
+                    rc = helper.convert_vm_list(requested, options)
                 else
                     helper.convert(requested.first, options)
+                    rc = 0
                 end
+
+                if options[:shift_cleanup]
+                    if rc.zero?
+                        helper.shift_cleanup(requested, options)
+                    else
+                        puts 'Skipping --shift-cleanup since not every VM was imported.'
+                    end
+                end
+
+                exit rc
             elsif vm_list
                 exit helper.convert_batch(vm_list, options)
             elsif vm_names
